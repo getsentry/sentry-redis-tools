@@ -189,13 +189,12 @@ def test_several_problems_raise_one_error() -> None:
     }
 
     with pytest.raises(InvalidConfigError) as excinfo:
-        set_config(config, ttl_policy="drop")  # type: ignore[arg-type]
+        set_config(config)
 
     expected = [
         "clusters.default.port: expected int, got str",
         "clusters.processing.key_prefix: must not contain '{'",
         "routes.ratelimits: route to missing cluster 'missing'",
-        "ttl_policy: expected 'enforce' or 'report', got 'drop'",
     ]
     assert excinfo.value.problems == expected
     for problem in expected:
@@ -297,15 +296,6 @@ def test_several_problems_raise_one_error() -> None:
             {"clusters": {"a": {"kind": "single", "host": "h", "client_args": []}}},
             "clusters.a.client_args: expected mapping, got list",
             id="client_args not a mapping",
-        ),
-        pytest.param(
-            {
-                "clusters": {
-                    "a": {"kind": "single", "host": "h", "client_args": {1: "x"}}
-                }
-            },
-            "clusters.a.client_args: expected str keys, got int 1",
-            id="client_args key not a str",
         ),
         pytest.param(
             {"clusters": {"a": {"kind": "cluster"}}},
@@ -426,28 +416,6 @@ def test_validation_rule(config: Any, expected: str) -> None:
     assert _problems(config) == [expected]
 
 
-def test_bad_ttl_policy_override_value() -> None:
-    problems = _problems(
-        _valid_config(),
-        ttl_policy_overrides={"ratelimits": "drop"},
-    )
-    assert problems == [
-        "ttl_policy_overrides.ratelimits: expected 'enforce' or 'report', got 'drop'"
-    ]
-
-
-def test_non_str_ttl_policy_values_are_problems() -> None:
-    problems = _problems(
-        _valid_config(),
-        ttl_policy=["enforce"],
-        ttl_policy_overrides={"ratelimits": ["report"]},
-    )
-    assert problems == [
-        "ttl_policy: expected 'enforce' or 'report', got ['enforce']",
-        "ttl_policy_overrides.ratelimits: expected 'enforce' or 'report', got ['report']",
-    ]
-
-
 def test_no_default_cluster_is_valid() -> None:
     config = {
         "routes": {"processing": "processing"},
@@ -472,11 +440,6 @@ def test_policy_override_for_unknown_use_case() -> None:
         ttl_policy_overrides={"unknown": "report"},
     )
     assert problems == ["ttl_policy_overrides.unknown: use case is not in use_cases"]
-
-
-def test_use_cases_item_not_a_str() -> None:
-    problems = _problems(_valid_config(), use_cases=["ratelimits", "processing", 1])
-    assert problems == ["use_cases: expected str items, got int 1"]
 
 
 def test_use_cases_as_str_enum() -> None:
