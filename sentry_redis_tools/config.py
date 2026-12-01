@@ -110,9 +110,8 @@ def set_config(
     """
     Validate `config` and store it for the process.
 
-    `use_cases` is an iterable of allowed use case names (a `StrEnum` class
-    works). `None` allows any name. `ttl_policy_overrides` maps a use case to
-    its own TTL policy.
+    - if `use_cases` is None, any name is allowed
+    - `ttl_policy_overrides` maps a use case to its own TTL policy
     """
     global _state
     _state = _build_state(
@@ -246,7 +245,7 @@ def _parse_client_args(
     if not isinstance(value, Mapping):
         problems.append(f"{path}: expected mapping, got {_type_name(value)}")
         return _empty_mapping()
-    # Values are not checked: they go to the redis client as they are.
+
     return MappingProxyType(dict(value))
 
 
@@ -286,8 +285,6 @@ def _parse_config(
                 problems.append(f"{path}: use case is not in use_cases")
             if not _check_str(path, cluster_name, problems):
                 continue
-            # Only check the target when `clusters` itself is valid, so a bad
-            # `clusters` does not also report every route.
             if cluster_names is not None and cluster_name not in cluster_names:
                 problems.append(f"{path}: route to missing cluster {cluster_name!r}")
             routes[use_case] = cluster_name
@@ -377,7 +374,6 @@ def _parse_redis_cluster(
 
     key_prefix: Any = raw.get("key_prefix")
     if "key_prefix" in raw and _check_str(f"{path}.key_prefix", key_prefix, problems):
-        # A `{` would start a hash tag and change the slot of every key.
         if "{" in key_prefix:
             problems.append(f"{path}.key_prefix: must not contain '{{'")
 
