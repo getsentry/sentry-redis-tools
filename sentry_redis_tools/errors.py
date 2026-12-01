@@ -10,8 +10,7 @@ class SentryRedisToolsError(Exception):
 class InvalidConfigError(SentryRedisToolsError):
     """
     The config given to `set_config` or `override_config` is not valid.
-
-    `problems` lists every problem found, one string each.
+    Lists all found problems.
     """
 
     def __init__(self, problems: Sequence[str]) -> None:
