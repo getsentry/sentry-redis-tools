@@ -1,5 +1,7 @@
 import json
+from enum import StrEnum
 from pathlib import Path
+from typing import Any, Iterator
 
 import pytest
 
@@ -13,12 +15,47 @@ from sentry_redis_tools import (
     UnknownUseCaseError,
     UnsupportedCommandError,
     load_config_file,
+    override_config,
+    set_config,
 )
 from sentry_redis_tools.config import (
     HostConfig,
     RedisClusterConfig,
     SingleClusterConfig,
 )
+from sentry_redis_tools import config as config_module
+from sentry_redis_tools.metrics import DummyMetricsBackend
+
+
+@pytest.fixture(autouse=True)
+def reset_state(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    monkeypatch.setattr(config_module, "_state", None)
+    yield
+
+
+def _valid_config() -> dict[str, Any]:
+    return {
+        "routes": {"ratelimits": "default", "processing": "processing"},
+        "clusters": {
+            "default": {"kind": "single", "host": "redis-default-0.sentry."},
+            "processing": {
+                "kind": "cluster",
+                "hosts": [{"host": "rc-processing.sentry.", "port": 6379}],
+            },
+        },
+    }
+
+
+def _problems(config: Any, **kwargs: Any) -> list[str]:
+    with pytest.raises(InvalidConfigError) as excinfo:
+        set_config(config, **kwargs)
+    return excinfo.value.problems
+
+
+def _state() -> config_module._State:
+    state = config_module._get_state()
+    assert state is not None
+    return state
 
 
 def test_errors_subclass_base() -> None:
@@ -63,6 +100,531 @@ def test_model_is_frozen() -> None:
     single = SingleClusterConfig(host="localhost")
     with pytest.raises(AttributeError):
         single.host = "other"  # type: ignore[misc]
+
+
+def test_set_config_builds_model_with_defaults() -> None:
+    set_config(_valid_config())
+
+    state = _state()
+    assert dict(state.config.routes) == {
+        "ratelimits": "default",
+        "processing": "processing",
+    }
+    assert state.config.clusters["default"] == SingleClusterConfig(
+        host="redis-default-0.sentry.", port=6379, db=0, client_args={}
+    )
+    assert state.config.clusters["processing"] == RedisClusterConfig(
+        hosts=(HostConfig(host="rc-processing.sentry.", port=6379),),
+        readonly_mode=False,
+        client_args={},
+        key_prefix=None,
+    )
+    assert state.use_cases is None
+    assert state.metrics is None
+    assert state.ttl_policy == "enforce"
+    assert dict(state.ttl_policy_overrides) == {}
+
+
+def test_set_config_stores_metrics_and_policy() -> None:
+    metrics = DummyMetricsBackend()
+    set_config(
+        _valid_config(),
+        metrics=metrics,
+        ttl_policy="report",
+        ttl_policy_overrides={"ratelimits": "enforce"},
+    )
+
+    state = _state()
+    assert state.metrics is metrics
+    assert state.ttl_policy == "report"
+    assert dict(state.ttl_policy_overrides) == {"ratelimits": "enforce"}
+
+
+def test_set_config_keeps_given_fields() -> None:
+    config = {
+        "clusters": {
+            "default": {
+                "kind": "single",
+                "host": "localhost",
+                "port": 6380,
+                "db": 3,
+                "client_args": {"socket_timeout": 1.0, "password": "x"},
+            },
+            "cluster": {
+                "kind": "cluster",
+                "hosts": [{"host": "localhost", "port": 7000}],
+                "readonly_mode": True,
+                "client_args": {"max_connections": 4},
+            },
+        },
+    }
+    set_config(config)
+
+    clusters = _state().config.clusters
+    assert clusters["default"] == SingleClusterConfig(
+        host="localhost",
+        port=6380,
+        db=3,
+        client_args={"socket_timeout": 1.0, "password": "x"},
+    )
+    assert clusters["cluster"] == RedisClusterConfig(
+        hosts=(HostConfig(host="localhost", port=7000),),
+        readonly_mode=True,
+        client_args={"max_connections": 4},
+    )
+    assert dict(_state().config.routes) == {}
+
+
+def test_several_problems_raise_one_error() -> None:
+    config = {
+        "routes": {"ratelimits": "missing"},
+        "clusters": {
+            "default": {"kind": "single", "host": "localhost", "port": "6379"},
+            "processing": {
+                "kind": "cluster",
+                "hosts": [{"host": "localhost", "port": 7000}],
+                "key_prefix": "{test}:",
+            },
+        },
+    }
+
+    with pytest.raises(InvalidConfigError) as excinfo:
+        set_config(config, ttl_policy="drop")  # type: ignore[arg-type]
+
+    expected = [
+        "clusters.default.port: expected int, got str",
+        "clusters.processing.key_prefix: must not contain '{'",
+        "routes.ratelimits: route to missing cluster 'missing'",
+        "ttl_policy: expected 'enforce' or 'report', got 'drop'",
+    ]
+    assert excinfo.value.problems == expected
+    for problem in expected:
+        assert problem in str(excinfo.value)
+
+
+@pytest.mark.parametrize(
+    "config, expected",
+    [
+        pytest.param(
+            ["not", "a", "mapping"],
+            "config: expected mapping, got list",
+            id="config not a mapping",
+        ),
+        pytest.param({}, "clusters: missing required field", id="missing clusters"),
+        pytest.param(
+            {"clusters": {}, "extra": 1},
+            "config.extra: unknown field",
+            id="unknown top level field",
+        ),
+        pytest.param(
+            {"clusters": []},
+            "clusters: expected mapping, got list",
+            id="clusters not a mapping",
+        ),
+        pytest.param(
+            {"clusters": {}, "routes": []},
+            "routes: expected mapping, got list",
+            id="routes not a mapping",
+        ),
+        pytest.param(
+            {"clusters": {"a": "localhost"}},
+            "clusters.a: expected mapping, got str",
+            id="cluster not a mapping",
+        ),
+        pytest.param(
+            {"clusters": {"a": {"host": "localhost"}}},
+            "clusters.a.kind: missing required field",
+            id="missing kind",
+        ),
+        pytest.param(
+            {"clusters": {"a": {"kind": 1}}},
+            "clusters.a.kind: expected str, got int",
+            id="kind not a str",
+        ),
+        pytest.param(
+            {"clusters": {"a": {"kind": "sentinel"}}},
+            "clusters.a.kind: unknown kind 'sentinel'",
+            id="unknown kind",
+        ),
+        pytest.param(
+            {
+                "clusters": {
+                    "a": {
+                        "kind": "delegator",
+                        "clusters": [{"name": "b", "primary": True}],
+                    }
+                }
+            },
+            "clusters.a.kind: unknown kind 'delegator'",
+            id="delegator kind",
+        ),
+        pytest.param(
+            {"clusters": {"a": {"kind": "single", "host": "h", "hosts": []}}},
+            "clusters.a.hosts: unknown field",
+            id="single unknown field",
+        ),
+        pytest.param(
+            {"clusters": {"a": {"kind": "single", "host": "h", "key_prefix": "p:"}}},
+            "clusters.a.key_prefix: unknown field",
+            id="single key_prefix",
+        ),
+        pytest.param(
+            {"clusters": {"a": {"kind": "single"}}},
+            "clusters.a.host: missing required field",
+            id="single missing host",
+        ),
+        pytest.param(
+            {"clusters": {"a": {"kind": "single", "host": 1}}},
+            "clusters.a.host: expected str, got int",
+            id="single host not a str",
+        ),
+        pytest.param(
+            {"clusters": {"a": {"kind": "single", "host": ""}}},
+            "clusters.a.host: must not be empty",
+            id="single host empty",
+        ),
+        pytest.param(
+            {"clusters": {"a": {"kind": "single", "host": "h", "port": True}}},
+            "clusters.a.port: expected int, got bool",
+            id="single port bool",
+        ),
+        pytest.param(
+            {"clusters": {"a": {"kind": "single", "host": "h", "db": "0"}}},
+            "clusters.a.db: expected int, got str",
+            id="single db not an int",
+        ),
+        pytest.param(
+            {"clusters": {"a": {"kind": "single", "host": "h", "client_args": []}}},
+            "clusters.a.client_args: expected mapping, got list",
+            id="client_args not a mapping",
+        ),
+        pytest.param(
+            {
+                "clusters": {
+                    "a": {"kind": "single", "host": "h", "client_args": {1: "x"}}
+                }
+            },
+            "clusters.a.client_args: expected str keys, got int 1",
+            id="client_args key not a str",
+        ),
+        pytest.param(
+            {"clusters": {"a": {"kind": "cluster"}}},
+            "clusters.a.hosts: missing required field",
+            id="cluster missing hosts",
+        ),
+        pytest.param(
+            {"clusters": {"a": {"kind": "cluster", "hosts": "localhost:7000"}}},
+            "clusters.a.hosts: expected list, got str",
+            id="cluster hosts not a list",
+        ),
+        pytest.param(
+            {"clusters": {"a": {"kind": "cluster", "hosts": []}}},
+            "clusters.a.hosts: must have at least 1 entry",
+            id="cluster hosts empty",
+        ),
+        pytest.param(
+            {"clusters": {"a": {"kind": "cluster", "hosts": ["localhost"]}}},
+            "clusters.a.hosts[0]: expected mapping, got str",
+            id="cluster host entry not a mapping",
+        ),
+        pytest.param(
+            {"clusters": {"a": {"kind": "cluster", "hosts": [{"host": "h"}]}}},
+            "clusters.a.hosts[0].port: missing required field",
+            id="cluster host entry missing port",
+        ),
+        pytest.param(
+            {"clusters": {"a": {"kind": "cluster", "hosts": [{"port": 7000}]}}},
+            "clusters.a.hosts[0].host: missing required field",
+            id="cluster host entry missing host",
+        ),
+        pytest.param(
+            {
+                "clusters": {
+                    "a": {
+                        "kind": "cluster",
+                        "hosts": [{"host": "h", "port": 7000, "db": 0}],
+                    }
+                }
+            },
+            "clusters.a.hosts[0].db: unknown field",
+            id="cluster host entry unknown field",
+        ),
+        pytest.param(
+            {
+                "clusters": {
+                    "a": {"kind": "cluster", "hosts": [{"host": "h", "port": "7000"}]}
+                }
+            },
+            "clusters.a.hosts[0].port: expected int, got str",
+            id="cluster host entry port not an int",
+        ),
+        pytest.param(
+            {
+                "clusters": {
+                    "a": {
+                        "kind": "cluster",
+                        "hosts": [{"host": "h", "port": 7000}],
+                        "readonly_mode": "yes",
+                    }
+                }
+            },
+            "clusters.a.readonly_mode: expected bool, got str",
+            id="cluster readonly_mode not a bool",
+        ),
+        pytest.param(
+            {
+                "clusters": {
+                    "a": {
+                        "kind": "cluster",
+                        "hosts": [{"host": "h", "port": 7000}],
+                        "key_prefix": 1,
+                    }
+                }
+            },
+            "clusters.a.key_prefix: expected str, got int",
+            id="cluster key_prefix not a str",
+        ),
+        pytest.param(
+            {
+                "clusters": {
+                    "a": {
+                        "kind": "cluster",
+                        "hosts": [{"host": "h", "port": 7000}],
+                        "key_prefix": "test-{gw0}:",
+                    }
+                }
+            },
+            "clusters.a.key_prefix: must not contain '{'",
+            id="cluster key_prefix with brace",
+        ),
+        pytest.param(
+            {
+                "clusters": {
+                    "a": {
+                        "kind": "cluster",
+                        "hosts": [{"host": "h", "port": 7000}],
+                        "slaves": [],
+                    }
+                }
+            },
+            "clusters.a.slaves: unknown field",
+            id="cluster unknown field",
+        ),
+        pytest.param(
+            {"clusters": {"a": {"kind": "single", "host": "h"}}, "routes": {"x": 1}},
+            "routes.x: expected str, got int",
+            id="route value not a str",
+        ),
+        pytest.param(
+            {"clusters": {"a": {"kind": "single", "host": "h"}}, "routes": {"x": "b"}},
+            "routes.x: route to missing cluster 'b'",
+            id="route to missing cluster",
+        ),
+    ],
+)
+def test_validation_rule(config: Any, expected: str) -> None:
+    assert _problems(config) == [expected]
+
+
+def test_bad_ttl_policy_override_value() -> None:
+    problems = _problems(
+        _valid_config(),
+        ttl_policy_overrides={"ratelimits": "drop"},
+    )
+    assert problems == [
+        "ttl_policy_overrides.ratelimits: expected 'enforce' or 'report', got 'drop'"
+    ]
+
+
+def test_non_str_ttl_policy_values_are_problems() -> None:
+    problems = _problems(
+        _valid_config(),
+        ttl_policy=["enforce"],
+        ttl_policy_overrides={"ratelimits": ["report"]},
+    )
+    assert problems == [
+        "ttl_policy: expected 'enforce' or 'report', got ['enforce']",
+        "ttl_policy_overrides.ratelimits: expected 'enforce' or 'report', got ['report']",
+    ]
+
+
+def test_no_default_cluster_is_valid() -> None:
+    config = {
+        "routes": {"processing": "processing"},
+        "clusters": {
+            "processing": {"kind": "single", "host": "localhost"},
+        },
+    }
+    set_config(config)
+
+    assert set(_state().config.clusters) == {"processing"}
+
+
+def test_route_for_unknown_use_case() -> None:
+    problems = _problems(_valid_config(), use_cases=["ratelimits"])
+    assert problems == ["routes.processing: use case is not in use_cases"]
+
+
+def test_policy_override_for_unknown_use_case() -> None:
+    problems = _problems(
+        _valid_config(),
+        use_cases=["ratelimits", "processing"],
+        ttl_policy_overrides={"unknown": "report"},
+    )
+    assert problems == ["ttl_policy_overrides.unknown: use case is not in use_cases"]
+
+
+def test_use_cases_item_not_a_str() -> None:
+    problems = _problems(_valid_config(), use_cases=["ratelimits", "processing", 1])
+    assert problems == ["use_cases: expected str items, got int 1"]
+
+
+def test_use_cases_as_str_enum() -> None:
+    class UseCase(StrEnum):
+        RATELIMITS = "ratelimits"
+        PROCESSING = "processing"
+
+    set_config(
+        _valid_config(),
+        use_cases=UseCase,
+        ttl_policy="report",
+        ttl_policy_overrides={UseCase.RATELIMITS: "enforce"},
+    )
+
+    state = _state()
+    assert state.use_cases == frozenset(["ratelimits", "processing"])
+    assert dict(state.ttl_policy_overrides) == {"ratelimits": "enforce"}
+    assert all(type(name) is str for name in state.use_cases)
+    assert all(type(name) is str for name in state.ttl_policy_overrides)
+
+
+def test_failed_set_config_keeps_previous_state() -> None:
+    set_config(_valid_config(), ttl_policy="report")
+    before = config_module._get_state()
+
+    with pytest.raises(InvalidConfigError):
+        set_config({"clusters": {"a": {"kind": "delegator"}}})
+
+    assert config_module._get_state() is before
+
+
+def test_ci_cluster_config_passes() -> None:
+    # The sentry CI "cluster" entry (INFRENG-623), in the new schema.
+    hosts = [{"host": "0.0.0.0", "port": port} for port in range(7000, 7003)]
+    config = {
+        "clusters": {
+            "cluster": {"kind": "cluster", "hosts": hosts, "key_prefix": "test-gw0:"},
+        },
+    }
+    set_config(config)
+
+    cluster = _state().config.clusters["cluster"]
+    assert isinstance(cluster, RedisClusterConfig)
+    assert cluster.hosts == tuple(
+        HostConfig(host="0.0.0.0", port=port) for port in range(7000, 7003)
+    )
+    assert cluster.key_prefix == "test-gw0:"
+
+
+def test_override_config_replaces_and_restores() -> None:
+    metrics = DummyMetricsBackend()
+    set_config(
+        _valid_config(),
+        metrics=metrics,
+        use_cases=["ratelimits", "processing"],
+        ttl_policy="report",
+        ttl_policy_overrides={"ratelimits": "enforce"},
+    )
+    before = config_module._get_state()
+    override = {"clusters": {"default": {"kind": "single", "host": "other"}}}
+
+    with override_config(override):
+        state = _state()
+        assert dict(state.config.clusters) == {
+            "default": SingleClusterConfig(host="other")
+        }
+        assert state.metrics is metrics
+        assert state.use_cases == frozenset(["ratelimits", "processing"])
+        assert state.ttl_policy == "report"
+        assert dict(state.ttl_policy_overrides) == {"ratelimits": "enforce"}
+
+    assert config_module._get_state() is before
+
+
+def test_override_config_sets_policy() -> None:
+    set_config(_valid_config(), ttl_policy="enforce")
+
+    with override_config(
+        _valid_config(),
+        ttl_policy="report",
+        ttl_policy_overrides={"processing": "enforce"},
+    ):
+        state = _state()
+        assert state.ttl_policy == "report"
+        assert dict(state.ttl_policy_overrides) == {"processing": "enforce"}
+
+    state = _state()
+    assert state.ttl_policy == "enforce"
+    assert dict(state.ttl_policy_overrides) == {}
+
+
+def test_override_config_restores_on_exception() -> None:
+    set_config(_valid_config())
+    before = config_module._get_state()
+    override = {"clusters": {"default": {"kind": "single", "host": "other"}}}
+
+    with pytest.raises(RuntimeError):
+        with override_config(override):
+            assert _state() is not before
+            raise RuntimeError("boom")
+
+    assert config_module._get_state() is before
+
+
+def test_override_config_validates_against_current_use_cases() -> None:
+    set_config(_valid_config(), use_cases=["ratelimits", "processing"])
+    before = config_module._get_state()
+    override = {
+        "routes": {"unknown": "default"},
+        "clusters": {"default": {"kind": "single", "host": "other"}},
+    }
+
+    with pytest.raises(InvalidConfigError) as excinfo:
+        with override_config(override):
+            pass  # pragma: no cover
+
+    assert excinfo.value.problems == ["routes.unknown: use case is not in use_cases"]
+    assert config_module._get_state() is before
+
+
+def test_override_config_before_set_config() -> None:
+    override = {"clusters": {"default": {"kind": "single", "host": "other"}}}
+
+    with override_config(override):
+        state = _state()
+        assert dict(state.config.clusters) == {
+            "default": SingleClusterConfig(host="other")
+        }
+        assert state.ttl_policy == "enforce"
+        assert dict(state.ttl_policy_overrides) == {}
+        assert state.use_cases is None
+        assert state.metrics is None
+
+    assert config_module._get_state() is None
+
+
+def test_override_config_nested() -> None:
+    set_config(_valid_config())
+    outer_config = {"clusters": {"default": {"kind": "single", "host": "outer"}}}
+    inner_config = {"clusters": {"default": {"kind": "single", "host": "inner"}}}
+
+    with override_config(outer_config):
+        outer = config_module._get_state()
+        with override_config(inner_config):
+            assert _state().config.clusters["default"] == SingleClusterConfig(
+                host="inner"
+            )
+        assert config_module._get_state() is outer
 
 
 def test_package_exports() -> None:

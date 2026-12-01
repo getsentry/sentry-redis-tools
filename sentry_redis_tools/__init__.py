@@ -1,4 +1,8 @@
-from sentry_redis_tools.config import load_config_file
+from sentry_redis_tools.config import (
+    load_config_file,
+    override_config,
+    set_config,
+)
 from sentry_redis_tools.errors import (
     ConfigNotSetError,
     InvalidConfigError,
@@ -18,4 +22,6 @@ __all__ = [
     "UnknownUseCaseError",
     "UnsupportedCommandError",
     "load_config_file",
+    "override_config",
+    "set_config",
 ]
