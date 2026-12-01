@@ -239,12 +239,29 @@ def _check_bool(path: str, value: object, problems: list[str]) -> bool:
     return True
 
 
+# Client arguments the library sets itself, from other fields or from
+# `get_client`. A `client_args` entry for one would be silently overwritten.
+_SINGLE_RESERVED_ARGS = ("host", "port", "db", "decode_responses")
+_CLUSTER_RESERVED_ARGS = (
+    "startup_nodes",
+    "host",
+    "port",
+    "readonly_mode",
+    "read_from_replicas",
+    "decode_responses",
+)
+
+
 def _parse_client_args(
-    path: str, value: object, problems: list[str]
+    path: str, value: object, reserved: Iterable[str], problems: list[str]
 ) -> Mapping[str, Any]:
     if not isinstance(value, Mapping):
         problems.append(f"{path}: expected mapping, got {_type_name(value)}")
         return _empty_mapping()
+
+    for key in reserved:
+        if key in value:
+            problems.append(f"{path}.{key}: set by the library, not allowed here")
 
     return MappingProxyType(dict(value))
 
@@ -288,6 +305,15 @@ def _parse_config(
             if cluster_names is not None and cluster_name not in cluster_names:
                 problems.append(f"{path}: route to missing cluster {cluster_name!r}")
             routes[use_case] = cluster_name
+
+        # With no `default` cluster, every known use case needs a route.
+        if (
+            use_cases is not None
+            and cluster_names is not None
+            and "default" not in cluster_names
+        ):
+            for use_case in sorted(use_cases - set(raw_routes)):
+                problems.append(f"routes.{use_case}: no route and no 'default' cluster")
 
     return UseCaseConfig(
         routes=MappingProxyType(routes), clusters=MappingProxyType(clusters)
@@ -334,7 +360,10 @@ def _parse_single(
     db = raw.get("db", 0)
     _check_int(f"{path}.db", db, problems)
     client_args = _parse_client_args(
-        f"{path}.client_args", raw.get("client_args", {}), problems
+        f"{path}.client_args",
+        raw.get("client_args", {}),
+        _SINGLE_RESERVED_ARGS,
+        problems,
     )
 
     if len(problems) > before:
@@ -369,7 +398,10 @@ def _parse_redis_cluster(
     readonly_mode = raw.get("readonly_mode", False)
     _check_bool(f"{path}.readonly_mode", readonly_mode, problems)
     client_args = _parse_client_args(
-        f"{path}.client_args", raw.get("client_args", {}), problems
+        f"{path}.client_args",
+        raw.get("client_args", {}),
+        _CLUSTER_RESERVED_ARGS,
+        problems,
     )
 
     key_prefix: Any = raw.get("key_prefix")

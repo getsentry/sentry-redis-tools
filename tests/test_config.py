@@ -298,6 +298,28 @@ def test_several_problems_raise_one_error() -> None:
             id="client_args not a mapping",
         ),
         pytest.param(
+            {
+                "clusters": {
+                    "a": {"kind": "single", "host": "h", "client_args": {"port": 1}}
+                }
+            },
+            "clusters.a.client_args.port: set by the library, not allowed here",
+            id="single client_args reserved key",
+        ),
+        pytest.param(
+            {
+                "clusters": {
+                    "a": {
+                        "kind": "cluster",
+                        "hosts": [{"host": "h", "port": 7000}],
+                        "client_args": {"read_from_replicas": True},
+                    }
+                }
+            },
+            "clusters.a.client_args.read_from_replicas: set by the library, not allowed here",
+            id="cluster client_args reserved key",
+        ),
+        pytest.param(
             {"clusters": {"a": {"kind": "cluster"}}},
             "clusters.a.hosts: missing required field",
             id="cluster missing hosts",
@@ -426,6 +448,25 @@ def test_no_default_cluster_is_valid() -> None:
     set_config(config)
 
     assert set(_state().config.clusters) == {"processing"}
+
+
+def test_no_default_cluster_valid_when_every_use_case_routed() -> None:
+    config = {
+        "routes": {"processing": "processing"},
+        "clusters": {"processing": {"kind": "single", "host": "localhost"}},
+    }
+    set_config(config, use_cases=["processing"])
+
+    assert dict(_state().config.routes) == {"processing": "processing"}
+
+
+def test_unrouted_use_case_needs_default_cluster() -> None:
+    config = {
+        "routes": {"processing": "processing"},
+        "clusters": {"processing": {"kind": "single", "host": "localhost"}},
+    }
+    problems = _problems(config, use_cases=["ratelimits", "processing"])
+    assert problems == ["routes.ratelimits: no route and no 'default' cluster"]
 
 
 def test_route_for_unknown_use_case() -> None:
