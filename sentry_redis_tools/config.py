@@ -1,21 +1,5 @@
 """
-Use case config: the model and the loader.
-
-A config maps use case names to clusters (`routes`) and describes each
-cluster (`clusters`)::
-
-    {
-        "routes": {"ratelimits": "default"},
-        "clusters": {
-            "default": {"kind": "single", "host": "127.0.0.1"},
-            "processing": {
-                "kind": "cluster",
-                "hosts": [{"host": "127.0.0.1", "port": 7000}],
-            },
-        },
-    }
-
-`load_config_file` reads such a config from a JSON file.
+Maps use-case names to clusters and describes each cluster
 """
 
 import json
@@ -43,7 +27,7 @@ class HostConfig:
 @dataclass(frozen=True)
 class SingleClusterConfig:
     """
-    A cluster of kind `single`: one Redis server.
+    A cluster of kind `single`, i.e. a standalone Redis server
 
     `client_args` holds only the arguments from the config. Base arguments are
     merged in when the client is built.
@@ -58,7 +42,7 @@ class SingleClusterConfig:
 @dataclass(frozen=True)
 class RedisClusterConfig:
     """
-    A cluster of kind `cluster`: a Redis Cluster.
+    A cluster of kind `cluster`, i.e. a Redis Cluster
 
     `client_args` holds only the arguments from the config. Base arguments are
     merged in when the client is built. `key_prefix` is for tests only.
@@ -75,19 +59,13 @@ ClusterConfig = Union[SingleClusterConfig, RedisClusterConfig]
 
 @dataclass(frozen=True)
 class UseCaseConfig:
-    """
-    A validated config: use case routes and the clusters they name.
-    """
-
     routes: Mapping[str, str]
     clusters: Mapping[str, ClusterConfig]
 
 
 def load_config_file(path: str) -> Any:
     """
-    Read a JSON config file and return its parsed content.
-
-    This does no validation. `set_config` validates the config.
+    Read a JSON config file and return its parsed content (unvalidated)
     """
     with open(path) as f:
         return json.load(f)

@@ -1,13 +1,9 @@
-"""
-Errors raised by the use case config and client API.
-"""
-
 from typing import Sequence
 
 
 class SentryRedisToolsError(Exception):
     """
-    Base class for every error of the use case config and client API.
+    Base class for errors of the use case config and client API.
     """
 
 
