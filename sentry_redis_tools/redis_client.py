@@ -24,15 +24,35 @@ client.
 
 The backing client is built on the first command, not before, so start-up
 opens no connection. Use cases on one cluster share one backing client.
+
+`pipeline()` returns a `RedisClientPipeline`. Each queued command goes
+through the same check and `key_prefix` as a single command, and `execute()`
+gives the whole queue to `RedisClient._send_pipeline`. `register_script()`
+returns a `RedisClientScript`, and `lock()` returns a redis-py lock that sends
+its commands through the client.
 """
 
 from __future__ import annotations
 
+import hashlib
 import threading
 from binascii import crc_hqx
-from typing import Any, Callable, Iterator, Mapping, NoReturn, Optional, Sequence
+from typing import (
+    Any,
+    Callable,
+    Iterable,
+    Iterator,
+    Mapping,
+    NamedTuple,
+    NoReturn,
+    Optional,
+    Sequence,
+    Union,
+)
 
-from redis.exceptions import DataError, ResponseError
+from redis.client import Pipeline
+from redis.exceptions import DataError, NoScriptError, ResponseError
+from redis.lock import Lock
 
 from sentry_redis_tools import config as _config
 from sentry_redis_tools.clients import RedisCluster, StrictRedis
@@ -57,9 +77,14 @@ from sentry_redis_tools.failover_redis import FailoverRedis
 from sentry_redis_tools.retrying_cluster import RetryingRedisCluster
 
 __all__ = [
+    "QueuedCommand",
     "RedisClient",
+    "RedisClientPipeline",
+    "RedisClientScript",
     "RedisClusterClient",
+    "RedisClusterClientPipeline",
     "StrictRedisClient",
+    "StrictRedisClientPipeline",
     "get_client",
 ]
 
@@ -77,6 +102,11 @@ _REDIS_PY_CLUSTER_BASE_ARGS: Mapping[str, Any] = {
 # True when the cluster class is redis-py-cluster 2.x (redis-py 3.x), False
 # when it is `redis.RedisCluster` (redis-py 4.x).
 _REDIS_PY_CLUSTER: bool = RedisCluster.__module__.startswith("rediscluster")
+
+if _REDIS_PY_CLUSTER:
+    from rediscluster.pipeline import ClusterPipeline
+else:
+    from redis.cluster import ClusterPipeline
 
 # Commands that see the keys of every worker. They are refused when a
 # `key_prefix` is set. `scan_iter` works.
@@ -99,8 +129,6 @@ _REPLY_KEY_FIRST: frozenset[str] = frozenset(
 _REPLY_STREAM_NAMES: frozenset[str] = frozenset(["XREAD", "XREADGROUP"])
 
 _SLOTS = 16384
-
-_NOT_IMPLEMENTED = "{} is not supported by the use case client before INFRENG-1084"
 
 
 def _encode_key(key: object) -> bytes:
@@ -165,14 +193,16 @@ class RedisClient:
     `use_case` is the use case name and `cluster_name` is the cluster that
     the config routes it to.
 
-    `pipeline`, `transaction`, `lock` and `register_script` raise
-    `NotImplementedError` until INFRENG-1084. `pubsub` and `monitor` raise
-    `UnsupportedCommandError`.
+    `pipeline` returns a `RedisClientPipeline`, `register_script` a
+    `RedisClientScript` and `lock` a redis-py lock. `pubsub` and `monitor`
+    raise `UnsupportedCommandError`.
     """
 
     use_case: str
     cluster_name: str
     key_prefix: Optional[str]
+    # The pipeline class of the kind.
+    _pipeline_class: type[RedisClientPipeline]
 
     def __init__(
         self,
@@ -282,21 +312,75 @@ class RedisClient:
                 return [
                     type(item)([self._strip_key(item[0]), *item[1:]]) for item in reply
                 ]
+        if entry.script:
+            return self._strip_script_reply(reply)
         return reply
 
-    # Helpers that send commands outside of `execute_command` in redis-py.
+    def _strip_script_reply(self, reply: Any) -> Any:
+        # A script can return key names anywhere, so the prefix is removed
+        # from each string, also in nested lists, as sentry's test wrapper
+        # does. A value that starts with the prefix loses it too.
+        if isinstance(reply, list):
+            return [self._strip_script_reply(item) for item in reply]
+        return self._strip_key(reply)
 
-    def pipeline(self, *args: Any, **kwargs: Any) -> NoReturn:
-        raise NotImplementedError(_NOT_IMPLEMENTED.format("pipeline"))
+    # Pipelines, scripts and locks.
 
-    def transaction(self, *args: Any, **kwargs: Any) -> NoReturn:
-        raise NotImplementedError(_NOT_IMPLEMENTED.format("transaction"))
+    def pipeline(
+        self, transaction: Optional[bool] = True, shard_hint: Any = None
+    ) -> RedisClientPipeline:
+        """
+        A pipeline that queues commands until `execute()`. Each queued
+        command goes through the same check and `key_prefix` as a single
+        command. No connection opens before the first queued command.
+        """
+        return self._pipeline_class(self, transaction, shard_hint)
 
-    def lock(self, *args: Any, **kwargs: Any) -> NoReturn:
-        raise NotImplementedError(_NOT_IMPLEMENTED.format("lock"))
+    def _send_pipeline(
+        self,
+        commands: Sequence[QueuedCommand],
+        transaction: bool,
+        send: Callable[[], list[Any]],
+    ) -> list[Any]:
+        """
+        The hook that `RedisClientPipeline.execute` calls with the whole
+        queue. Checks and metrics that need every command of one `execute()`
+        (INFRENG-899, INFRENG-900) go here.
 
-    def register_script(self, *args: Any, **kwargs: Any) -> NoReturn:
-        raise NotImplementedError(_NOT_IMPLEMENTED.format("register_script"))
+        `commands` holds the queued commands in order. `transaction` is True
+        when the queue runs in `MULTI` / `EXEC`. `send` sends the queue to the
+        server and returns the replies, one per command, before the key
+        prefix is removed.
+
+        The default calls `send` and returns its result.
+        """
+        return send()
+
+    def register_script(self, script: Union[str, bytes]) -> RedisClientScript:
+        """
+        A Lua script that runs through this client. No connection opens
+        before the first call.
+        """
+        return RedisClientScript(self, script)
+
+    def lock(
+        self,
+        name: Any,
+        timeout: Optional[float] = None,
+        sleep: float = 0.1,
+        *,
+        lock_class: Optional[type[Any]] = None,
+        **kwargs: Any,
+    ) -> Any:
+        """
+        A redis-py lock on the key `name`. The lock sends its commands and
+        scripts through this client, so they get the command check and the
+        `key_prefix`. Other keyword arguments (`blocking_timeout`,
+        `thread_local`, and `blocking` on redis-py 4.x) go to the lock class.
+        """
+        if lock_class is None:
+            lock_class = _ClientLock
+        return lock_class(self, name, timeout=timeout, sleep=sleep, **kwargs)
 
     def pubsub(self, *args: Any, **kwargs: Any) -> NoReturn:
         raise UnsupportedCommandError("pubsub is not supported")
@@ -305,11 +389,294 @@ class RedisClient:
         raise UnsupportedCommandError("monitor is not supported")
 
 
+class QueuedCommand(NamedTuple):
+    """
+    One command in the queue of a `RedisClientPipeline`.
+
+    `info` is its command table entry, `args` the arguments as the caller
+    gave them, and `sent_args` the arguments sent to the server, with the
+    `key_prefix`.
+    """
+
+    info: CommandInfo
+    args: tuple[Any, ...]
+    sent_args: tuple[Any, ...]
+
+
+# Attributes that `RedisClientPipeline.__init__` sets. Other attributes are
+# read from and written to the backing pipeline.
+_PIPELINE_OWN_ATTRIBUTES: frozenset[str] = frozenset(
+    ["_client", "_transaction", "_shard_hint", "_pipe", "_queue"]
+)
+
+
+class RedisClientPipeline:
+    """
+    A pipeline of a `RedisClient`. Get it from `RedisClient.pipeline`.
+
+    Each command goes through `execute_command`: the command check and the
+    `key_prefix` of the client, then the queue of the backing pipeline (the
+    pipeline of the backing client). An admin or unknown command raises
+    `UnsupportedCommandError` when it is queued, and the commands queued
+    before it stay in the queue.
+
+    `execute()` gives the whole queue to `RedisClient._send_pipeline`, then
+    removes the `key_prefix` from the replies.
+
+    The command methods come from the redis-py pipeline class of the kind.
+    The redis-py `__init__` is not called. The backing pipeline is made on
+    first need, and other attributes (`command_stack`, `watching`,
+    `scripts`, ...) are read from and written to it.
+    """
+
+    _client: RedisClient
+    _transaction: Optional[bool]
+    _shard_hint: Any
+    _pipe: Any
+    _queue: list[QueuedCommand]
+
+    def __init__(
+        self, client: RedisClient, transaction: Optional[bool], shard_hint: Any
+    ) -> None:
+        object.__setattr__(self, "_client", client)
+        object.__setattr__(self, "_transaction", transaction)
+        object.__setattr__(self, "_shard_hint", shard_hint)
+        object.__setattr__(self, "_pipe", None)
+        object.__setattr__(self, "_queue", [])
+
+    def _get_pipe(self) -> Any:
+        pipe = self._pipe
+        if pipe is None:
+            backing = self._client._backing.get()
+            pipe = backing.pipeline(self._transaction, self._shard_hint)
+            object.__setattr__(self, "_pipe", pipe)
+        return pipe
+
+    def __getattr__(self, name: str) -> Any:
+        if name.startswith("__") or name in _PIPELINE_OWN_ATTRIBUTES:
+            raise AttributeError(name)
+        return getattr(self._get_pipe(), name)
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        # The inherited redis-py methods (for example `multi`) set pipeline
+        # state on `self`. It must land on the backing pipeline, which runs
+        # the commands.
+        if name in _PIPELINE_OWN_ATTRIBUTES:
+            object.__setattr__(self, name, value)
+        else:
+            setattr(self._get_pipe(), name, value)
+
+    def __repr__(self) -> str:
+        client = self._client
+        return (
+            f"<{type(self).__name__} use_case={client.use_case!r} "
+            f"cluster_name={client.cluster_name!r}>"
+        )
+
+    def __del__(self) -> None:
+        # The backing pipeline resets itself when it is collected.
+        pass
+
+    def __enter__(self) -> RedisClientPipeline:
+        return self
+
+    def __exit__(self, *args: Any) -> None:
+        self.reset()
+
+    def __len__(self) -> int:
+        return len(self._queue)
+
+    def __bool__(self) -> bool:
+        return True
+
+    def execute_command(self, *args: Any, **kwargs: Any) -> Any:
+        """
+        Check the command, add the key prefix, and queue the command on the
+        backing pipeline. Returns the pipeline.
+
+        On the single kind after `watch()` and before `multi()`, the backing
+        pipeline sends the command at once: the reply is returned, without
+        the key prefix.
+
+        Raises `UnsupportedCommandError` for an admin or unknown command,
+        before anything is queued or sent.
+        """
+        info, sent_args = self._client._prepare(args)
+        pipe = self._get_pipe()
+        result = pipe.execute_command(*sent_args, **kwargs)
+        if result is pipe:
+            self._queue.append(QueuedCommand(info, tuple(args), sent_args))
+            return self
+        return self._client._strip_reply(info, result)
+
+    def execute(self, raise_on_error: bool = True) -> list[Any]:
+        """
+        Send the queue and return the replies, in queue order. With
+        `raise_on_error=False`, a failed command gives its exception as its
+        reply.
+        """
+        queue = self._queue
+        object.__setattr__(self, "_queue", [])
+        pipe = self._pipe
+        transaction = bool(self._transaction) or bool(
+            getattr(pipe, "explicit_transaction", False)
+        )
+
+        def send() -> list[Any]:
+            if pipe is None:
+                return []
+            return list(pipe.execute(raise_on_error))
+
+        replies = self._client._send_pipeline(tuple(queue), transaction, send)
+        client = self._client
+        return [
+            (
+                client._strip_reply(queue[index].info, reply)
+                if index < len(queue) and not isinstance(reply, Exception)
+                else reply
+            )
+            for index, reply in enumerate(replies)
+        ]
+
+    def reset(self) -> None:
+        """
+        Drop the queue and the `WATCH` state.
+        """
+        object.__setattr__(self, "_queue", [])
+        if self._pipe is not None:
+            self._pipe.reset()
+
+    def close(self) -> None:
+        """
+        The same as `reset`. The connection pool is shared, so it stays open.
+        """
+        self.reset()
+
+    # Helpers that would send commands outside of `execute_command`.
+
+    def pipeline(self, *args: Any, **kwargs: Any) -> NoReturn:
+        raise UnsupportedCommandError("pipeline is not supported in a pipeline")
+
+    def transaction(self, *args: Any, **kwargs: Any) -> NoReturn:
+        raise UnsupportedCommandError("transaction is not supported in a pipeline")
+
+    def pubsub(self, *args: Any, **kwargs: Any) -> NoReturn:
+        raise UnsupportedCommandError("pubsub is not supported")
+
+    def monitor(self, *args: Any, **kwargs: Any) -> NoReturn:
+        raise UnsupportedCommandError("monitor is not supported")
+
+
+class StrictRedisClientPipeline(RedisClientPipeline, Pipeline):  # type: ignore
+    """
+    The pipeline of a `StrictRedisClient`. The command methods are the ones
+    of `redis.client.Pipeline`, so `watch`, `multi`, `unwatch` and `discard`
+    work as there, and redis-py `Script` objects can run in it.
+    """
+
+
+class RedisClusterClientPipeline(RedisClientPipeline, ClusterPipeline):  # type: ignore
+    """
+    The pipeline of a `RedisClusterClient`. The command methods are the ones
+    of the cluster pipeline class (redis-py-cluster 2.x on redis-py 3.x,
+    `redis.cluster.ClusterPipeline` on 4.x), so the commands that it blocks
+    (`mget`, `mset`, `pfcount`, `evalsha`, `keys`, ...) stay blocked, and
+    `delete` and `unlink` take one key.
+
+    There are no transactions: `watch`, `multi` and `unwatch` raise
+    `UnsupportedCommandError`.
+    """
+
+    def watch(self, *names: Any) -> NoReturn:
+        raise UnsupportedCommandError("watch is not supported on a cluster")
+
+    def multi(self) -> NoReturn:
+        raise UnsupportedCommandError("multi is not supported on a cluster")
+
+    def unwatch(self) -> NoReturn:
+        raise UnsupportedCommandError("unwatch is not supported on a cluster")
+
+    def touch(self, *names: Any) -> RedisClientPipeline:
+        # redis-py 4.x splits `TOUCH` by slot with a pipeline of its own.
+        result: RedisClientPipeline = self.execute_command("TOUCH", *names)
+        return result
+
+    def scan_iter(self, *args: Any, **kwargs: Any) -> NoReturn:
+        # redis-py-cluster 2.x sends `SCAN` to the nodes at once.
+        raise UnsupportedCommandError("scan_iter is not supported in a pipeline")
+
+
+class RedisClientScript:
+    """
+    A Lua script that runs through a `RedisClient`. Get it from
+    `RedisClient.register_script`.
+
+    Call it as a redis-py `Script`: `script(keys=[...], args=[...])`. On a
+    client it sends `EVALSHA`, and `EVAL` when the server does not have the
+    script (`NOSCRIPT`). With `client=<RedisClientPipeline>` it queues `EVAL`,
+    because a `NOSCRIPT` error shows only at `execute()`.
+
+    The commands go through the client, so the keys get the command check
+    and the `key_prefix`, and the prefix is removed from the reply.
+    """
+
+    def __init__(self, registered_client: RedisClient, script: Union[str, bytes]):
+        self.registered_client = registered_client
+        self.script = script
+        body = script.encode("utf-8") if isinstance(script, str) else bytes(script)
+        self.sha = hashlib.sha1(body).hexdigest()
+
+    def __repr__(self) -> str:
+        return f"<{type(self).__name__} sha={self.sha!r}>"
+
+    def __call__(
+        self,
+        keys: Optional[Sequence[Any]] = None,
+        args: Optional[Iterable[Any]] = None,
+        client: Union[RedisClient, RedisClientPipeline, None] = None,
+    ) -> Any:
+        if client is None:
+            client = self.registered_client
+        keys = list(keys or ())
+        values = [*keys, *(args or ())]
+        if isinstance(client, RedisClientPipeline):
+            return client.execute_command("EVAL", self.script, len(keys), *values)
+        if not isinstance(client, RedisClient):
+            raise TypeError(
+                "client must be a RedisClient or a RedisClientPipeline, "
+                f"not {type(client).__name__}"
+            )
+        try:
+            return client.execute_command("EVALSHA", self.sha, len(keys), *values)
+        except NoScriptError:
+            # `EVAL` also caches the script on the server.
+            return client.execute_command("EVAL", self.script, len(keys), *values)
+
+
+class _ClientLock(Lock):  # type: ignore
+    """
+    The redis-py lock of `RedisClient.lock`.
+
+    redis-py keeps the scripts of a lock class on the class. This subclass
+    has its own, so its `RedisClientScript` objects do not replace the
+    scripts that `redis.lock.Lock` uses for plain redis-py clients.
+    """
+
+    lua_release = None
+    lua_extend = None
+    lua_reacquire = None
+
+
 class StrictRedisClient(RedisClient, StrictRedis):  # type: ignore
     """
     The use case client for a `single` cluster. The command methods are the
     ones of `redis.StrictRedis`. The backing client is a `FailoverRedis`.
+
+    `transaction(func, *watches)` is the redis-py one, on this client's
+    pipeline.
     """
+
+    _pipeline_class = StrictRedisClientPipeline
 
 
 class RedisClusterClient(RedisClient, RedisCluster):  # type: ignore
@@ -322,7 +689,26 @@ class RedisClusterClient(RedisClient, RedisCluster):  # type: ignore
     The multi-key methods below send one command per slot through
     `execute_command`, so keys can be in different slots on both redis-py
     versions. They are not atomic across slots.
+
+    There are no transactions: `pipeline(transaction=True)`,
+    `pipeline(shard_hint=...)` and `transaction()` raise
+    `UnsupportedCommandError`, as the backing cluster classes do not have
+    them.
     """
+
+    _pipeline_class = RedisClusterClientPipeline
+
+    def pipeline(
+        self, transaction: Optional[bool] = None, shard_hint: Any = None
+    ) -> RedisClientPipeline:
+        if transaction:
+            raise UnsupportedCommandError("transactions are not supported on a cluster")
+        if shard_hint:
+            raise UnsupportedCommandError("shard_hint is not supported on a cluster")
+        return self._pipeline_class(self, transaction, None)
+
+    def transaction(self, *args: Any, **kwargs: Any) -> NoReturn:
+        raise UnsupportedCommandError("transactions are not supported on a cluster")
 
     def _group_by_slot(self, keys: Sequence[Any]) -> dict[int, list[int]]:
         """

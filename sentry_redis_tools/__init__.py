@@ -18,6 +18,8 @@ from sentry_redis_tools.errors import (
 if TYPE_CHECKING:
     from sentry_redis_tools.redis_client import (
         RedisClient,
+        RedisClientPipeline,
+        RedisClientScript,
         RedisClusterClient,
         StrictRedisClient,
         get_client,
@@ -26,7 +28,14 @@ if TYPE_CHECKING:
 # The client names import `redis`. They load on first use, so
 # `import sentry_redis_tools` does not import `redis`.
 _CLIENT_NAMES = frozenset(
-    ["RedisClient", "RedisClusterClient", "StrictRedisClient", "get_client"]
+    [
+        "RedisClient",
+        "RedisClientPipeline",
+        "RedisClientScript",
+        "RedisClusterClient",
+        "StrictRedisClient",
+        "get_client",
+    ]
 )
 
 
@@ -44,6 +53,8 @@ __all__ = [
     "MissingTTLError",
     "NoDefaultClusterError",
     "RedisClient",
+    "RedisClientPipeline",
+    "RedisClientScript",
     "RedisClusterClient",
     "SentryRedisToolsError",
     "StrictRedisClient",
