@@ -6,16 +6,18 @@ import pytest
 import sentry_redis_tools
 from sentry_redis_tools import (
     ConfigNotSetError,
-    HostConfig,
     InvalidConfigError,
     MissingTTLError,
     NoDefaultClusterError,
-    RedisClusterConfig,
     SentryRedisToolsError,
-    SingleClusterConfig,
     UnknownUseCaseError,
     UnsupportedCommandError,
     load_config_file,
+)
+from sentry_redis_tools.config import (
+    HostConfig,
+    RedisClusterConfig,
+    SingleClusterConfig,
 )
 
 
