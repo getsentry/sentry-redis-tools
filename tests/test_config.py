@@ -456,6 +456,34 @@ def test_policy_override_for_unknown_use_case() -> None:
     assert problems == ["ttl_policy_overrides.unknown: use case is not in use_cases"]
 
 
+@pytest.mark.parametrize("policy", ["drop", None, ["enforce"]])
+def test_bad_ttl_policy_values(policy: Any) -> None:
+    problems = _problems(
+        _valid_config(),
+        ttl_policy=policy,
+        ttl_policy_overrides={"ratelimits": policy},
+    )
+    assert problems == [
+        f"ttl_policy: expected 'enforce' or 'report', got {policy!r}",
+        f"ttl_policy_overrides.ratelimits: expected 'enforce' or 'report', got {policy!r}",
+    ]
+
+
+def test_override_config_rejects_bad_ttl_policy() -> None:
+    set_config(_valid_config())
+    before = config_module._get_state()
+    bad: Any = "drop"
+
+    with pytest.raises(InvalidConfigError) as excinfo:
+        with override_config(_valid_config(), ttl_policy=bad):
+            pass  # pragma: no cover
+
+    assert excinfo.value.problems == [
+        "ttl_policy: expected 'enforce' or 'report', got 'drop'"
+    ]
+    assert config_module._get_state() is before
+
+
 def test_use_cases_as_str_enum() -> None:
     class UseCase(StrEnum):
         RATELIMITS = "ratelimits"

@@ -13,6 +13,7 @@ from typing import (
     Mapping,
     Optional,
     Union,
+    get_args,
 )
 
 from sentry_redis_tools.errors import InvalidConfigError
@@ -114,12 +115,12 @@ def set_config(
     overrides = {str(k): v for k, v in (ttl_policy_overrides or {}).items()}
 
     parsed = _parse_config(config, allowed, problems)
-    if allowed is not None:
-        for name in overrides:
-            if name not in allowed:
-                problems.append(
-                    f"ttl_policy_overrides.{name}: use case is not in use_cases"
-                )
+    _check_ttl_policy("ttl_policy", ttl_policy, problems)
+    for name, policy in overrides.items():
+        path = f"ttl_policy_overrides.{name}"
+        if allowed is not None and name not in allowed:
+            problems.append(f"{path}: use case is not in use_cases")
+        _check_ttl_policy(path, policy, problems)
     if problems:
         raise InvalidConfigError(problems)
 
@@ -183,6 +184,11 @@ def _check_type(path: str, value: object, kind: type, problems: list[str]) -> bo
     expected = "mapping" if kind is Mapping else kind.__name__
     problems.append(f"{path}: expected {expected}, got {type(value).__name__}")
     return False
+
+
+def _check_ttl_policy(path: str, value: object, problems: list[str]) -> None:
+    if value not in get_args(TtlPolicy):
+        problems.append(f"{path}: expected 'enforce' or 'report', got {value!r}")
 
 
 def _read_fields(
