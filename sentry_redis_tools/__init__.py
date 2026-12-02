@@ -18,11 +18,14 @@ from sentry_redis_tools.errors import (
 if TYPE_CHECKING:
     from sentry_redis_tools.redis_client import (
         RedisClient,
+        RedisClusterClient,
         StrictRedisClient,
         get_client,
     )
 
-_CLIENT_NAMES = frozenset(["RedisClient", "StrictRedisClient", "get_client"])
+_CLIENT_NAMES = frozenset(
+    ["RedisClient", "RedisClusterClient", "StrictRedisClient", "get_client"]
+)
 
 
 def __getattr__(name: str) -> Any:
@@ -39,6 +42,7 @@ __all__ = [
     "MissingTTLError",
     "NoDefaultClusterError",
     "RedisClient",
+    "RedisClusterClient",
     "SentryRedisToolsError",
     "StrictRedisClient",
     "UnknownUseCaseError",
