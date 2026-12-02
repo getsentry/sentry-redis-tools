@@ -197,10 +197,17 @@ def test_lookup_ignores_case_and_type() -> None:
     assert lookup_command((b"Get", b"k")) is COMMANDS["GET"]
 
 
+def test_command_has_entries_with_and_without_a_subcommand() -> None:
+    assert lookup_command(("COMMAND",)) is COMMANDS["COMMAND"]
+    assert lookup_command(("COMMAND", "COUNT")) is COMMANDS["COMMAND COUNT"]
+    assert lookup_command(("COMMAND COUNT",)) is COMMANDS["COMMAND COUNT"]
+
+
 @pytest.mark.parametrize(
     "args",
     [
         ("FLUSHALL",),
+        ("FLUSHDB",),
         ("CONFIG GET", "maxmemory"),
         ("CONFIG", "GET", "maxmemory"),
         ("SUBSCRIBE", "channel"),
@@ -420,7 +427,6 @@ UNSUPPORTED_COMMANDS = frozenset(
         "ACL",
         "CLIENT",
         "CLUSTER",
-        "COMMAND",
         "CONFIG",
         "FUNCTION",
         "LATENCY",
@@ -444,7 +450,6 @@ UNSUPPORTED_COMMANDS = frozenset(
         "FAILOVER",
         "FLUSHALL",
         "FLUSHDB",
-        "INFO",
         "LASTSAVE",
         "LOLWUT",
         "MIGRATE",
