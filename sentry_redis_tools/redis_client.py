@@ -12,7 +12,9 @@ Each command goes through one path, `RedisClient.execute_command`:
 
 1. Look up the command in the command table (`commands.lookup_command`). An
    admin or unknown command raises `UnsupportedCommandError`.
-2. Send the command to the backing client.
+2. Add `key_prefix` to the key arguments (cluster kind, tests only).
+3. Send the command to the backing client.
+4. Remove `key_prefix` from replies that hold key names.
 
 The command methods (`get`, `hset`, ...) come from the redis-py classes by
 inheritance, and each one calls `self.execute_command`. The client does not
@@ -34,7 +36,12 @@ from redis.exceptions import DataError, ResponseError
 
 from sentry_redis_tools import config as _config
 from sentry_redis_tools.clients import RedisCluster, StrictRedis
-from sentry_redis_tools.commands import lookup_command
+from sentry_redis_tools.commands import (
+    CommandInfo,
+    key_positions,
+    lookup_command,
+    normalize_args,
+)
 from sentry_redis_tools.config import (
     ClusterConfig,
     RedisClusterConfig,
@@ -70,6 +77,26 @@ _REDIS_PY_CLUSTER_BASE_ARGS: Mapping[str, Any] = {
 # True when the cluster class is redis-py-cluster 2.x (redis-py 3.x), False
 # when it is `redis.RedisCluster` (redis-py 4.x).
 _REDIS_PY_CLUSTER: bool = RedisCluster.__module__.startswith("rediscluster")
+
+# Commands that see the keys of every worker. They are refused when a
+# `key_prefix` is set. `scan_iter` works.
+_UNSUPPORTED_WITH_KEY_PREFIX: frozenset[str] = frozenset(["RANDOMKEY", "SCAN"])
+
+# Commands whose reply holds key names, by where the names are.
+_REPLY_KEY_LIST: frozenset[str] = frozenset(["KEYS"])
+_REPLY_KEY_FIRST: frozenset[str] = frozenset(
+    [
+        "BLMPOP",
+        "BLPOP",
+        "BRPOP",
+        "BZMPOP",
+        "BZPOPMAX",
+        "BZPOPMIN",
+        "LMPOP",
+        "ZMPOP",
+    ]
+)
+_REPLY_STREAM_NAMES: frozenset[str] = frozenset(["XREAD", "XREADGROUP"])
 
 _SLOTS = 16384
 
@@ -127,7 +154,7 @@ class _Backing:
 # Attributes that `RedisClient.__init__` sets. `__getattr__` never forwards
 # them, so a client that was not initialized does not build a backing client.
 _OWN_ATTRIBUTES: frozenset[str] = frozenset(
-    ["use_case", "cluster_name", "_backing", "_raw_backing"]
+    ["use_case", "cluster_name", "key_prefix", "_backing", "_raw_backing"]
 )
 
 
@@ -145,6 +172,7 @@ class RedisClient:
 
     use_case: str
     cluster_name: str
+    key_prefix: Optional[str]
 
     def __init__(
         self,
@@ -152,12 +180,14 @@ class RedisClient:
         cluster_name: str,
         backing: _Backing,
         *,
+        key_prefix: Optional[str] = None,
         raw_backing: Optional[_Backing] = None,
     ) -> None:
         # The redis-py `__init__` is not called on purpose: it makes a
         # connection pool, and the 4.x `RedisCluster` connects.
         self.use_case = use_case
         self.cluster_name = cluster_name
+        self.key_prefix = key_prefix
         self._backing = backing
         self._raw_backing = raw_backing if raw_backing is not None else backing
 
@@ -187,13 +217,72 @@ class RedisClient:
 
     def execute_command(self, *args: Any, **kwargs: Any) -> Any:
         """
-        Check the command and send it to the backing client.
+        Check the command, add the key prefix, send the command to the
+        backing client, and remove the key prefix from the reply.
 
         Raises `UnsupportedCommandError` for an admin or unknown command,
         before anything is sent.
         """
-        lookup_command(args)
-        return self._backing.get().execute_command(*args, **kwargs)
+        entry, args = self._prepare(args)
+        reply = self._backing.get().execute_command(*args, **kwargs)
+        return self._strip_reply(entry, reply)
+
+    def _prepare(self, args: Sequence[Any]) -> tuple[CommandInfo, tuple[Any, ...]]:
+        """
+        Check the command and add the key prefix to its keys.
+        """
+        entry = lookup_command(args)
+        if self.key_prefix is None:
+            return entry, tuple(args)
+        if entry.name in _UNSUPPORTED_WITH_KEY_PREFIX:
+            raise UnsupportedCommandError(
+                f"redis command {entry.name!r} is not supported with a key_prefix"
+            )
+        new_args = list(args)
+        # Positions index into the normalized arguments, where a command name
+        # given as one string ("XGROUP CREATE") is two words.
+        offset = len(normalize_args(args)) - len(args)
+        for position in key_positions(entry, args):
+            new_args[position - offset] = self._prefix_key(new_args[position - offset])
+        if entry.name == "KEYS" and len(new_args) > 1:
+            new_args[1] = self._prefix_key(new_args[1])
+        return entry, tuple(new_args)
+
+    def _prefix_key(self, key: Any) -> Any:
+        prefix = self.key_prefix
+        if prefix is None:
+            return key
+        if isinstance(key, (bytes, memoryview)):
+            return prefix.encode("utf-8") + bytes(key)
+        return f"{prefix}{key}"
+
+    def _strip_key(self, key: Any) -> Any:
+        prefix = self.key_prefix
+        if prefix is None:
+            return key
+        if isinstance(key, bytes):
+            encoded = prefix.encode("utf-8")
+            return key[len(encoded) :] if key.startswith(encoded) else key
+        if isinstance(key, str) and key.startswith(prefix):
+            return key[len(prefix) :]
+        return key
+
+    def _strip_reply(self, entry: CommandInfo, reply: Any) -> Any:
+        if self.key_prefix is None or reply is None:
+            return reply
+        name = entry.name
+        if name in _REPLY_KEY_LIST and isinstance(reply, (list, tuple, set)):
+            return type(reply)(self._strip_key(key) for key in reply)
+        if name in _REPLY_KEY_FIRST and isinstance(reply, (list, tuple)) and reply:
+            return type(reply)([self._strip_key(reply[0]), *reply[1:]])
+        if name in _REPLY_STREAM_NAMES:
+            if isinstance(reply, dict):
+                return {self._strip_key(k): v for k, v in reply.items()}
+            if isinstance(reply, list):
+                return [
+                    type(item)([self._strip_key(item[0]), *item[1:]]) for item in reply
+                ]
+        return reply
 
     # Helpers that send commands outside of `execute_command` in redis-py.
 
@@ -237,11 +326,12 @@ class RedisClusterClient(RedisClient, RedisCluster):  # type: ignore
 
     def _group_by_slot(self, keys: Sequence[Any]) -> dict[int, list[int]]:
         """
-        Map each slot to the indexes of its keys.
+        Map each slot to the indexes of its keys. The slot is the one of the
+        prefixed key, which is the key on the server.
         """
         groups: dict[int, list[int]] = {}
         for index, key in enumerate(keys):
-            slot = _key_slot(_encode_key(key))
+            slot = _key_slot(_encode_key(self._prefix_key(key)))
             groups.setdefault(slot, []).append(index)
         return groups
 
@@ -316,13 +406,14 @@ class RedisClusterClient(RedisClient, RedisCluster):  # type: ignore
         # `DUMP` gives binary data, so it goes through the backing client
         # that does not decode replies.
         raw = self._raw_backing.get()
-        lookup_command(("DUMP", src))
-        payload = raw.execute_command("DUMP", src)
+        _, dump_args = self._prepare(("DUMP", src))
+        payload = raw.execute_command(*dump_args)
         if payload is None:
             raise ResponseError("no such key")
         ttl = int(self.execute_command("PTTL", src))
-        restore_args = ("RESTORE", dst, max(ttl, 0), payload, "REPLACE")
-        lookup_command(restore_args)
+        _, restore_args = self._prepare(
+            ("RESTORE", dst, max(ttl, 0), payload, "REPLACE")
+        )
         raw.execute_command(*restore_args)
         self.execute_command("DEL", src)
         return True
@@ -335,12 +426,15 @@ class RedisClusterClient(RedisClient, RedisCluster):  # type: ignore
         **kwargs: Any,
     ) -> Iterator[Any]:
         """
-        Iterate over the keys of every primary with `SCAN`.
+        Iterate over the keys of every primary with `SCAN`. With a
+        `key_prefix`, only keys with the prefix are returned, without it.
         """
         lookup_command(("SCAN", 0))
-        yield from self._backing.get().scan_iter(
-            match=match, count=count, _type=_type, **kwargs
-        )
+        if self.key_prefix is not None:
+            match = self._prefix_key(match if match is not None else "*")
+        backing = self._backing.get()
+        for key in backing.scan_iter(match=match, count=count, _type=_type, **kwargs):
+            yield self._strip_key(key)
 
 
 def _list_or_args(keys: Any, args: Sequence[Any]) -> list[Any]:
@@ -472,12 +566,11 @@ def get_client(use_case: str, *, decode_responses: bool = True) -> RedisClient:
 
         backing = _get_backing(cluster_name, cluster, decode_responses)
         if isinstance(cluster, RedisClusterConfig):
-            if cluster.key_prefix is not None:
-                raise NotImplementedError("key_prefix is not supported yet")
             client = RedisClusterClient(
                 name,
                 cluster_name,
                 backing,
+                key_prefix=cluster.key_prefix,
                 raw_backing=_get_backing(cluster_name, cluster, False),
             )
         else:
