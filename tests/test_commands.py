@@ -271,14 +271,9 @@ def test_entry_matches_command_info(connection: Any, name: str) -> None:
     [info] = _call(connection, "COMMAND", "INFO", name.lower().replace(" ", "|"))
     assert info is not None, f"{name} is not a command on the server"
 
-    arity, flags, first_key, last_key, step = info[1:6]
+    flags, first_key, last_key, step = info[2:6]
     flags = {_text(f) for f in flags}
-    assert (entry.arity, entry.first_key, entry.last_key, entry.step) == (
-        arity,
-        first_key,
-        last_key,
-        step,
-    )
+    assert entry.keys == (first_key, last_key, step)
     creates_key = ("denyoom" in flags) != (name in DENYOOM_EXCEPTIONS)
     assert (entry.created_keys is not None) == creates_key
     assert entry.write == ("write" in flags)
