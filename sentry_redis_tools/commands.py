@@ -412,6 +412,15 @@ _ENTRIES = [
     CommandInfo("PING"),
     CommandInfo("PUBLISH"),
     CommandInfo("TIME"),
+    # Server information
+    CommandInfo("COMMAND"),
+    CommandInfo("COMMAND COUNT"),
+    CommandInfo("COMMAND DOCS"),
+    CommandInfo("COMMAND GETKEYS"),
+    CommandInfo("COMMAND GETKEYSANDFLAGS"),
+    CommandInfo("COMMAND INFO"),
+    CommandInfo("COMMAND LIST"),
+    CommandInfo("INFO"),
 ]
 
 # The supported commands, by upper case name
