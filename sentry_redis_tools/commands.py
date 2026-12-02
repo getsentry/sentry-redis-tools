@@ -582,11 +582,13 @@ def get_keys(entry: CommandInfo, args: Sequence[object]) -> list[object]:
 
 def created_key_positions(entry: CommandInfo, args: Sequence[object]) -> list[int]:
     """
-    The positions of the keys one call can create, as indexes into
+    The positions of the keys one call may create, as indexes into
     `normalize_args(args)`.
 
-    Returns `[]` for a command that cannot create a key, and for `SORT` or
-    `GEORADIUS` with no `STORE` option.
+    Returns `[]` for a command that cannot create a key, and for `SORT`,
+    `GEORADIUS` or `GEORADIUSBYMEMBER` with no `STORE` option. No other option
+    is read: `XADD NOMKSTREAM`, `XGROUP CREATE` with no `MKSTREAM` and
+    `BITFIELD GET` create no key, but their key is returned.
     """
     if not entry.creates_key:
         return []
