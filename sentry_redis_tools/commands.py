@@ -1,6 +1,6 @@
 """
 The Redis command table: one entry for each command the use case client
-supports, and the set of commands it refuses.
+supports. The client refuses all other commands.
 
 Each entry gives the key positions of a command and its flags. The client
 checks, `key_prefix`, the metrics, the TTL check and the delegator read this
@@ -14,14 +14,14 @@ key counts from the end.
 Flags are "may" flags. They are fixed per command, not per call:
 
 - `write`: the server flags the command `write` (copied from `COMMAND INFO`).
-- `creates_key`: the command can leave a new key with no TTL. Not set for
-  `SETEX` and `PSETEX`, which always set a TTL, or for `RENAME`, `RENAMENX`,
-  `MOVE` and `COPY`, which give the key the TTL of its source. If the source
-  has no TTL, the key has none, also when it replaces a key with a TTL.
-- `created_keys`: which keys a `creates_key` command can create. `"all"` is
-  every key, `"first"` is the first key only (the destination of a `*STORE`
-  command), `"last"` is the last key only (the destination of a move), and
-  `"option"` is the key after a `STORE` or `STOREDIST` option.
+- `created_keys`: which keys the command can leave with no TTL. `None` is no
+  key. `"all"` is every key, `"first"` is the first key only (the destination
+  of a `*STORE` command), `"last"` is the last key only (the destination of a
+  move), and `"option"` is the key after a `STORE` or `STOREDIST` option. Not
+  set for `SETEX` and `PSETEX`, which always set a TTL, or for `RENAME`,
+  `RENAMENX`, `MOVE` and `COPY`, which give the key the TTL of its source. If
+  the source has no TTL, the key has none, also when it replaces a key with a
+  TTL.
 - `sets_ttl`: the command can set a TTL (`SET` with `EX`, the `EXPIRE`
   family).
 - `removes_ttl`: the command can remove a TTL and keep the value (`PERSIST`,
@@ -67,7 +67,6 @@ class CommandInfo:
     step: int = 0
     key_function: Optional[KeyFunction] = None
     write: bool = False
-    creates_key: bool = False
     created_keys: Optional[CreatedKeys] = None
     sets_ttl: bool = False
     removes_ttl: bool = False
@@ -157,251 +156,248 @@ def _option_store_keys(start: int, options: dict[str, int]) -> KeyFunction:
     return key_function
 
 
-def _first_key_only(args: Sequence[object]) -> list[int]:
-    """
-    `SORT_RO key [BY pattern] [GET pattern...]`: patterns are not keys.
-    """
-    return [1] if len(args) >= 2 else []
-
-
 _sort_keys = _option_store_keys(2, {"LIMIT": 2, "GET": 1, "BY": 1})
 _georadius_keys = _option_store_keys(5, {})
 
 
 class _Flags(TypedDict, total=False):
     write: bool
-    creates_key: bool
     created_keys: CreatedKeys
     sets_ttl: bool
-    script: bool
 
 
 _W: _Flags = {"write": True}
-_ALL: _Flags = {"write": True, "creates_key": True, "created_keys": "all"}
-_FIRST: _Flags = {"write": True, "creates_key": True, "created_keys": "first"}
-_LAST: _Flags = {"write": True, "creates_key": True, "created_keys": "last"}
-_OPTION: _Flags = {"write": True, "creates_key": True, "created_keys": "option"}
+_ALL: _Flags = {"write": True, "created_keys": "all"}
+_FIRST: _Flags = {"write": True, "created_keys": "first"}
+_LAST: _Flags = {"write": True, "created_keys": "last"}
+_OPTION: _Flags = {"write": True, "created_keys": "option"}
 _TTL: _Flags = {"write": True, "sets_ttl": True}
 _ALL_TTL: _Flags = {**_ALL, "sets_ttl": True}
-_SCRIPT: _Flags = {"script": True}
-_entry = CommandInfo
 
 _ENTRIES = [
     # Generic keyspace.
-    _entry("COPY", -3, 1, 2, 1, **_W),
-    _entry("DEL", -2, 1, -1, 1, **_W),
-    _entry("DUMP", 2, 1, 1, 1),
-    _entry("EXISTS", -2, 1, -1, 1),
-    _entry("EXPIRE", -3, 1, 1, 1, **_TTL),
-    _entry("EXPIREAT", -3, 1, 1, 1, **_TTL),
-    _entry("EXPIRETIME", 2, 1, 1, 1),
-    _entry("MOVE", 3, 1, 1, 1, **_W),
-    _entry("PERSIST", 2, 1, 1, 1, write=True, removes_ttl=True),
-    _entry("PEXPIRE", -3, 1, 1, 1, **_TTL),
-    _entry("PEXPIREAT", -3, 1, 1, 1, **_TTL),
-    _entry("PEXPIRETIME", 2, 1, 1, 1),
-    _entry("PTTL", 2, 1, 1, 1),
-    _entry("RENAME", 3, 1, 2, 1, **_W),
-    _entry("RENAMENX", 3, 1, 2, 1, **_W),
-    _entry("RESTORE", -4, 1, 1, 1, **_ALL_TTL),
-    _entry("SORT", -2, 1, 1, 1, key_function=_sort_keys, **_OPTION),
-    _entry("SORT_RO", -2, 1, 1, 1, key_function=_first_key_only),
-    _entry("TOUCH", -2, 1, -1, 1),
-    _entry("TTL", 2, 1, 1, 1),
-    _entry("TYPE", 2, 1, 1, 1),
-    _entry("UNLINK", -2, 1, -1, 1, **_W),
-    _entry("OBJECT ENCODING", 3, 2, 2, 1),
-    _entry("OBJECT FREQ", 3, 2, 2, 1),
-    _entry("OBJECT IDLETIME", 3, 2, 2, 1),
-    _entry("OBJECT REFCOUNT", 3, 2, 2, 1),
-    _entry("MEMORY USAGE", -3, 2, 2, 1),
+    CommandInfo("COPY", -3, 1, 2, 1, **_W),
+    CommandInfo("DEL", -2, 1, -1, 1, **_W),
+    CommandInfo("DUMP", 2, 1, 1, 1),
+    CommandInfo("EXISTS", -2, 1, -1, 1),
+    CommandInfo("EXPIRE", -3, 1, 1, 1, **_TTL),
+    CommandInfo("EXPIREAT", -3, 1, 1, 1, **_TTL),
+    CommandInfo("EXPIRETIME", 2, 1, 1, 1),
+    CommandInfo("MOVE", 3, 1, 1, 1, **_W),
+    CommandInfo("PERSIST", 2, 1, 1, 1, write=True, removes_ttl=True),
+    CommandInfo("PEXPIRE", -3, 1, 1, 1, **_TTL),
+    CommandInfo("PEXPIREAT", -3, 1, 1, 1, **_TTL),
+    CommandInfo("PEXPIRETIME", 2, 1, 1, 1),
+    CommandInfo("PTTL", 2, 1, 1, 1),
+    CommandInfo("RENAME", 3, 1, 2, 1, **_W),
+    CommandInfo("RENAMENX", 3, 1, 2, 1, **_W),
+    CommandInfo("RESTORE", -4, 1, 1, 1, **_ALL_TTL),
+    CommandInfo("SORT", -2, 1, 1, 1, key_function=_sort_keys, **_OPTION),
+    CommandInfo("SORT_RO", -2, 1, 1, 1),
+    CommandInfo("TOUCH", -2, 1, -1, 1),
+    CommandInfo("TTL", 2, 1, 1, 1),
+    CommandInfo("TYPE", 2, 1, 1, 1),
+    CommandInfo("UNLINK", -2, 1, -1, 1, **_W),
+    CommandInfo("OBJECT ENCODING", 3, 2, 2, 1),
+    CommandInfo("OBJECT FREQ", 3, 2, 2, 1),
+    CommandInfo("OBJECT IDLETIME", 3, 2, 2, 1),
+    CommandInfo("OBJECT REFCOUNT", 3, 2, 2, 1),
+    CommandInfo("MEMORY USAGE", -3, 2, 2, 1),
     # Keyspace scans: these see every use case on a shared server.
-    _entry("DBSIZE", 1),
-    _entry("KEYS", 2),
-    _entry("RANDOMKEY", 1),
-    _entry("SCAN", -2),
+    CommandInfo("DBSIZE", 1),
+    CommandInfo("KEYS", 2),
+    CommandInfo("RANDOMKEY", 1),
+    CommandInfo("SCAN", -2),
     # Strings.
-    _entry("APPEND", 3, 1, 1, 1, **_ALL),
-    _entry("DECR", 2, 1, 1, 1, **_ALL),
-    _entry("DECRBY", 3, 1, 1, 1, **_ALL),
-    _entry("GET", 2, 1, 1, 1),
-    _entry("GETDEL", 2, 1, 1, 1, **_W),
-    _entry("GETEX", -2, 1, 1, 1, removes_ttl=True, **_TTL),
-    _entry("GETRANGE", 4, 1, 1, 1),
-    _entry("GETSET", 3, 1, 1, 1, **_ALL),
-    _entry("INCR", 2, 1, 1, 1, **_ALL),
-    _entry("INCRBY", 3, 1, 1, 1, **_ALL),
-    _entry("INCRBYFLOAT", 3, 1, 1, 1, **_ALL),
-    _entry("LCS", -3, 1, 2, 1),
-    _entry("MGET", -2, 1, -1, 1),
-    _entry("MSET", -3, 1, -1, 2, **_ALL),
-    _entry("MSETNX", -3, 1, -1, 2, **_ALL),
-    _entry("PSETEX", 4, 1, 1, 1, **_TTL),
-    _entry("SET", -3, 1, 1, 1, **_ALL_TTL),
-    _entry("SETEX", 4, 1, 1, 1, **_TTL),
-    _entry("SETNX", 3, 1, 1, 1, **_ALL),
-    _entry("SETRANGE", 4, 1, 1, 1, **_ALL),
-    _entry("STRLEN", 2, 1, 1, 1),
-    _entry("SUBSTR", 4, 1, 1, 1),
+    CommandInfo("APPEND", 3, 1, 1, 1, **_ALL),
+    CommandInfo("DECR", 2, 1, 1, 1, **_ALL),
+    CommandInfo("DECRBY", 3, 1, 1, 1, **_ALL),
+    CommandInfo("GET", 2, 1, 1, 1),
+    CommandInfo("GETDEL", 2, 1, 1, 1, **_W),
+    CommandInfo("GETEX", -2, 1, 1, 1, removes_ttl=True, **_TTL),
+    CommandInfo("GETRANGE", 4, 1, 1, 1),
+    CommandInfo("GETSET", 3, 1, 1, 1, **_ALL),
+    CommandInfo("INCR", 2, 1, 1, 1, **_ALL),
+    CommandInfo("INCRBY", 3, 1, 1, 1, **_ALL),
+    CommandInfo("INCRBYFLOAT", 3, 1, 1, 1, **_ALL),
+    CommandInfo("LCS", -3, 1, 2, 1),
+    CommandInfo("MGET", -2, 1, -1, 1),
+    CommandInfo("MSET", -3, 1, -1, 2, **_ALL),
+    CommandInfo("MSETNX", -3, 1, -1, 2, **_ALL),
+    CommandInfo("PSETEX", 4, 1, 1, 1, **_TTL),
+    CommandInfo("SET", -3, 1, 1, 1, **_ALL_TTL),
+    CommandInfo("SETEX", 4, 1, 1, 1, **_TTL),
+    CommandInfo("SETNX", 3, 1, 1, 1, **_ALL),
+    CommandInfo("SETRANGE", 4, 1, 1, 1, **_ALL),
+    CommandInfo("STRLEN", 2, 1, 1, 1),
+    CommandInfo("SUBSTR", 4, 1, 1, 1),
     # Bitmaps.
-    _entry("BITCOUNT", -2, 1, 1, 1),
-    _entry("BITFIELD", -2, 1, 1, 1, **_ALL),
-    _entry("BITFIELD_RO", -2, 1, 1, 1),
-    _entry("BITOP", -4, 2, -1, 1, **_FIRST),
-    _entry("BITPOS", -3, 1, 1, 1),
-    _entry("GETBIT", 3, 1, 1, 1),
-    _entry("SETBIT", 4, 1, 1, 1, **_ALL),
+    CommandInfo("BITCOUNT", -2, 1, 1, 1),
+    CommandInfo("BITFIELD", -2, 1, 1, 1, **_ALL),
+    CommandInfo("BITFIELD_RO", -2, 1, 1, 1),
+    CommandInfo("BITOP", -4, 2, -1, 1, **_FIRST),
+    CommandInfo("BITPOS", -3, 1, 1, 1),
+    CommandInfo("GETBIT", 3, 1, 1, 1),
+    CommandInfo("SETBIT", 4, 1, 1, 1, **_ALL),
     # Hashes.
-    _entry("HDEL", -3, 1, 1, 1, **_W),
-    _entry("HEXISTS", 3, 1, 1, 1),
-    _entry("HGET", 3, 1, 1, 1),
-    _entry("HGETALL", 2, 1, 1, 1),
-    _entry("HINCRBY", 4, 1, 1, 1, **_ALL),
-    _entry("HINCRBYFLOAT", 4, 1, 1, 1, **_ALL),
-    _entry("HKEYS", 2, 1, 1, 1),
-    _entry("HLEN", 2, 1, 1, 1),
-    _entry("HMGET", -3, 1, 1, 1),
-    _entry("HMSET", -4, 1, 1, 1, **_ALL),
-    _entry("HRANDFIELD", -2, 1, 1, 1),
-    _entry("HSCAN", -3, 1, 1, 1),
-    _entry("HSET", -4, 1, 1, 1, **_ALL),
-    _entry("HSETNX", 4, 1, 1, 1, **_ALL),
-    _entry("HSTRLEN", 3, 1, 1, 1),
-    _entry("HVALS", 2, 1, 1, 1),
+    CommandInfo("HDEL", -3, 1, 1, 1, **_W),
+    CommandInfo("HEXISTS", 3, 1, 1, 1),
+    CommandInfo("HGET", 3, 1, 1, 1),
+    CommandInfo("HGETALL", 2, 1, 1, 1),
+    CommandInfo("HINCRBY", 4, 1, 1, 1, **_ALL),
+    CommandInfo("HINCRBYFLOAT", 4, 1, 1, 1, **_ALL),
+    CommandInfo("HKEYS", 2, 1, 1, 1),
+    CommandInfo("HLEN", 2, 1, 1, 1),
+    CommandInfo("HMGET", -3, 1, 1, 1),
+    CommandInfo("HMSET", -4, 1, 1, 1, **_ALL),
+    CommandInfo("HRANDFIELD", -2, 1, 1, 1),
+    CommandInfo("HSCAN", -3, 1, 1, 1),
+    CommandInfo("HSET", -4, 1, 1, 1, **_ALL),
+    CommandInfo("HSETNX", 4, 1, 1, 1, **_ALL),
+    CommandInfo("HSTRLEN", 3, 1, 1, 1),
+    CommandInfo("HVALS", 2, 1, 1, 1),
     # Lists.
-    _entry("BLMOVE", 6, 1, 2, 1, blocking=True, **_LAST),
-    _entry("BLMPOP", -5, key_function=_numkeys_at(2), write=True, blocking=True),
-    _entry("BLPOP", -3, 1, -2, 1, write=True, blocking=True),
-    _entry("BRPOP", -3, 1, -2, 1, write=True, blocking=True),
-    _entry("BRPOPLPUSH", 4, 1, 2, 1, blocking=True, **_LAST),
-    _entry("LINDEX", 3, 1, 1, 1),
-    _entry("LINSERT", 5, 1, 1, 1, **_W),
-    _entry("LLEN", 2, 1, 1, 1),
-    _entry("LMOVE", 5, 1, 2, 1, **_LAST),
-    _entry("LMPOP", -4, key_function=_numkeys_at(1), **_W),
-    _entry("LPOP", -2, 1, 1, 1, **_W),
-    _entry("LPOS", -3, 1, 1, 1),
-    _entry("LPUSH", -3, 1, 1, 1, **_ALL),
-    _entry("LPUSHX", -3, 1, 1, 1, **_W),
-    _entry("LRANGE", 4, 1, 1, 1),
-    _entry("LREM", 4, 1, 1, 1, **_W),
-    _entry("LSET", 4, 1, 1, 1, **_W),
-    _entry("LTRIM", 4, 1, 1, 1, **_W),
-    _entry("RPOP", -2, 1, 1, 1, **_W),
-    _entry("RPOPLPUSH", 3, 1, 2, 1, **_LAST),
-    _entry("RPUSH", -3, 1, 1, 1, **_ALL),
-    _entry("RPUSHX", -3, 1, 1, 1, **_W),
+    CommandInfo("BLMOVE", 6, 1, 2, 1, blocking=True, **_LAST),
+    CommandInfo("BLMPOP", -5, key_function=_numkeys_at(2), write=True, blocking=True),
+    CommandInfo("BLPOP", -3, 1, -2, 1, write=True, blocking=True),
+    CommandInfo("BRPOP", -3, 1, -2, 1, write=True, blocking=True),
+    CommandInfo("BRPOPLPUSH", 4, 1, 2, 1, blocking=True, **_LAST),
+    CommandInfo("LINDEX", 3, 1, 1, 1),
+    CommandInfo("LINSERT", 5, 1, 1, 1, **_W),
+    CommandInfo("LLEN", 2, 1, 1, 1),
+    CommandInfo("LMOVE", 5, 1, 2, 1, **_LAST),
+    CommandInfo("LMPOP", -4, key_function=_numkeys_at(1), **_W),
+    CommandInfo("LPOP", -2, 1, 1, 1, **_W),
+    CommandInfo("LPOS", -3, 1, 1, 1),
+    CommandInfo("LPUSH", -3, 1, 1, 1, **_ALL),
+    CommandInfo("LPUSHX", -3, 1, 1, 1, **_W),
+    CommandInfo("LRANGE", 4, 1, 1, 1),
+    CommandInfo("LREM", 4, 1, 1, 1, **_W),
+    CommandInfo("LSET", 4, 1, 1, 1, **_W),
+    CommandInfo("LTRIM", 4, 1, 1, 1, **_W),
+    CommandInfo("RPOP", -2, 1, 1, 1, **_W),
+    CommandInfo("RPOPLPUSH", 3, 1, 2, 1, **_LAST),
+    CommandInfo("RPUSH", -3, 1, 1, 1, **_ALL),
+    CommandInfo("RPUSHX", -3, 1, 1, 1, **_W),
     # Sets.
-    _entry("SADD", -3, 1, 1, 1, **_ALL),
-    _entry("SCARD", 2, 1, 1, 1),
-    _entry("SDIFF", -2, 1, -1, 1),
-    _entry("SDIFFSTORE", -3, 1, -1, 1, **_FIRST),
-    _entry("SINTER", -2, 1, -1, 1),
-    _entry("SINTERCARD", -3, key_function=_numkeys_at(1)),
-    _entry("SINTERSTORE", -3, 1, -1, 1, **_FIRST),
-    _entry("SISMEMBER", 3, 1, 1, 1),
-    _entry("SMEMBERS", 2, 1, 1, 1),
-    _entry("SMISMEMBER", -3, 1, 1, 1),
-    _entry("SMOVE", 4, 1, 2, 1, **_LAST),
-    _entry("SPOP", -2, 1, 1, 1, **_W),
-    _entry("SRANDMEMBER", -2, 1, 1, 1),
-    _entry("SREM", -3, 1, 1, 1, **_W),
-    _entry("SSCAN", -3, 1, 1, 1),
-    _entry("SUNION", -2, 1, -1, 1),
-    _entry("SUNIONSTORE", -3, 1, -1, 1, **_FIRST),
+    CommandInfo("SADD", -3, 1, 1, 1, **_ALL),
+    CommandInfo("SCARD", 2, 1, 1, 1),
+    CommandInfo("SDIFF", -2, 1, -1, 1),
+    CommandInfo("SDIFFSTORE", -3, 1, -1, 1, **_FIRST),
+    CommandInfo("SINTER", -2, 1, -1, 1),
+    CommandInfo("SINTERCARD", -3, key_function=_numkeys_at(1)),
+    CommandInfo("SINTERSTORE", -3, 1, -1, 1, **_FIRST),
+    CommandInfo("SISMEMBER", 3, 1, 1, 1),
+    CommandInfo("SMEMBERS", 2, 1, 1, 1),
+    CommandInfo("SMISMEMBER", -3, 1, 1, 1),
+    CommandInfo("SMOVE", 4, 1, 2, 1, **_LAST),
+    CommandInfo("SPOP", -2, 1, 1, 1, **_W),
+    CommandInfo("SRANDMEMBER", -2, 1, 1, 1),
+    CommandInfo("SREM", -3, 1, 1, 1, **_W),
+    CommandInfo("SSCAN", -3, 1, 1, 1),
+    CommandInfo("SUNION", -2, 1, -1, 1),
+    CommandInfo("SUNIONSTORE", -3, 1, -1, 1, **_FIRST),
     # Sorted sets.
-    _entry("BZMPOP", -5, key_function=_numkeys_at(2), write=True, blocking=True),
-    _entry("BZPOPMAX", -3, 1, -2, 1, write=True, blocking=True),
-    _entry("BZPOPMIN", -3, 1, -2, 1, write=True, blocking=True),
-    _entry("ZADD", -4, 1, 1, 1, **_ALL),
-    _entry("ZCARD", 2, 1, 1, 1),
-    _entry("ZCOUNT", 4, 1, 1, 1),
-    _entry("ZDIFF", -3, key_function=_numkeys_at(1)),
-    _entry("ZDIFFSTORE", -4, 1, 1, 1, key_function=_destination_and_numkeys, **_FIRST),
-    _entry("ZINCRBY", 4, 1, 1, 1, **_ALL),
-    _entry("ZINTER", -3, key_function=_numkeys_at(1)),
-    _entry("ZINTERCARD", -3, key_function=_numkeys_at(1)),
-    _entry("ZINTERSTORE", -4, 1, 1, 1, key_function=_destination_and_numkeys, **_FIRST),
-    _entry("ZLEXCOUNT", 4, 1, 1, 1),
-    _entry("ZMPOP", -4, key_function=_numkeys_at(1), **_W),
-    _entry("ZMSCORE", -3, 1, 1, 1),
-    _entry("ZPOPMAX", -2, 1, 1, 1, **_W),
-    _entry("ZPOPMIN", -2, 1, 1, 1, **_W),
-    _entry("ZRANDMEMBER", -2, 1, 1, 1),
-    _entry("ZRANGE", -4, 1, 1, 1),
-    _entry("ZRANGEBYLEX", -4, 1, 1, 1),
-    _entry("ZRANGEBYSCORE", -4, 1, 1, 1),
-    _entry("ZRANGESTORE", -5, 1, 2, 1, **_FIRST),
-    _entry("ZRANK", -3, 1, 1, 1),
-    _entry("ZREM", -3, 1, 1, 1, **_W),
-    _entry("ZREMRANGEBYLEX", 4, 1, 1, 1, **_W),
-    _entry("ZREMRANGEBYRANK", 4, 1, 1, 1, **_W),
-    _entry("ZREMRANGEBYSCORE", 4, 1, 1, 1, **_W),
-    _entry("ZREVRANGE", -4, 1, 1, 1),
-    _entry("ZREVRANGEBYLEX", -4, 1, 1, 1),
-    _entry("ZREVRANGEBYSCORE", -4, 1, 1, 1),
-    _entry("ZREVRANK", -3, 1, 1, 1),
-    _entry("ZSCAN", -3, 1, 1, 1),
-    _entry("ZSCORE", 3, 1, 1, 1),
-    _entry("ZUNION", -3, key_function=_numkeys_at(1)),
-    _entry("ZUNIONSTORE", -4, 1, 1, 1, key_function=_destination_and_numkeys, **_FIRST),
+    CommandInfo("BZMPOP", -5, key_function=_numkeys_at(2), write=True, blocking=True),
+    CommandInfo("BZPOPMAX", -3, 1, -2, 1, write=True, blocking=True),
+    CommandInfo("BZPOPMIN", -3, 1, -2, 1, write=True, blocking=True),
+    CommandInfo("ZADD", -4, 1, 1, 1, **_ALL),
+    CommandInfo("ZCARD", 2, 1, 1, 1),
+    CommandInfo("ZCOUNT", 4, 1, 1, 1),
+    CommandInfo("ZDIFF", -3, key_function=_numkeys_at(1)),
+    CommandInfo(
+        "ZDIFFSTORE", -4, 1, 1, 1, key_function=_destination_and_numkeys, **_FIRST
+    ),
+    CommandInfo("ZINCRBY", 4, 1, 1, 1, **_ALL),
+    CommandInfo("ZINTER", -3, key_function=_numkeys_at(1)),
+    CommandInfo("ZINTERCARD", -3, key_function=_numkeys_at(1)),
+    CommandInfo(
+        "ZINTERSTORE", -4, 1, 1, 1, key_function=_destination_and_numkeys, **_FIRST
+    ),
+    CommandInfo("ZLEXCOUNT", 4, 1, 1, 1),
+    CommandInfo("ZMPOP", -4, key_function=_numkeys_at(1), **_W),
+    CommandInfo("ZMSCORE", -3, 1, 1, 1),
+    CommandInfo("ZPOPMAX", -2, 1, 1, 1, **_W),
+    CommandInfo("ZPOPMIN", -2, 1, 1, 1, **_W),
+    CommandInfo("ZRANDMEMBER", -2, 1, 1, 1),
+    CommandInfo("ZRANGE", -4, 1, 1, 1),
+    CommandInfo("ZRANGEBYLEX", -4, 1, 1, 1),
+    CommandInfo("ZRANGEBYSCORE", -4, 1, 1, 1),
+    CommandInfo("ZRANGESTORE", -5, 1, 2, 1, **_FIRST),
+    CommandInfo("ZRANK", -3, 1, 1, 1),
+    CommandInfo("ZREM", -3, 1, 1, 1, **_W),
+    CommandInfo("ZREMRANGEBYLEX", 4, 1, 1, 1, **_W),
+    CommandInfo("ZREMRANGEBYRANK", 4, 1, 1, 1, **_W),
+    CommandInfo("ZREMRANGEBYSCORE", 4, 1, 1, 1, **_W),
+    CommandInfo("ZREVRANGE", -4, 1, 1, 1),
+    CommandInfo("ZREVRANGEBYLEX", -4, 1, 1, 1),
+    CommandInfo("ZREVRANGEBYSCORE", -4, 1, 1, 1),
+    CommandInfo("ZREVRANK", -3, 1, 1, 1),
+    CommandInfo("ZSCAN", -3, 1, 1, 1),
+    CommandInfo("ZSCORE", 3, 1, 1, 1),
+    CommandInfo("ZUNION", -3, key_function=_numkeys_at(1)),
+    CommandInfo(
+        "ZUNIONSTORE", -4, 1, 1, 1, key_function=_destination_and_numkeys, **_FIRST
+    ),
     # HyperLogLog.
-    _entry("PFADD", -2, 1, 1, 1, **_ALL),
-    _entry("PFCOUNT", -2, 1, -1, 1),
-    _entry("PFMERGE", -2, 1, -1, 1, **_FIRST),
+    CommandInfo("PFADD", -2, 1, 1, 1, **_ALL),
+    CommandInfo("PFCOUNT", -2, 1, -1, 1),
+    CommandInfo("PFMERGE", -2, 1, -1, 1, **_FIRST),
     # Geo.
-    _entry("GEOADD", -5, 1, 1, 1, **_ALL),
-    _entry("GEODIST", -4, 1, 1, 1),
-    _entry("GEOHASH", -2, 1, 1, 1),
-    _entry("GEOPOS", -2, 1, 1, 1),
-    _entry("GEORADIUS", -6, 1, 1, 1, key_function=_georadius_keys, **_OPTION),
-    _entry("GEORADIUSBYMEMBER", -5, 1, 1, 1, key_function=_georadius_keys, **_OPTION),
-    _entry("GEORADIUSBYMEMBER_RO", -5, 1, 1, 1),
-    _entry("GEORADIUS_RO", -6, 1, 1, 1),
-    _entry("GEOSEARCH", -7, 1, 1, 1),
-    _entry("GEOSEARCHSTORE", -8, 1, 2, 1, **_FIRST),
+    CommandInfo("GEOADD", -5, 1, 1, 1, **_ALL),
+    CommandInfo("GEODIST", -4, 1, 1, 1),
+    CommandInfo("GEOHASH", -2, 1, 1, 1),
+    CommandInfo("GEOPOS", -2, 1, 1, 1),
+    CommandInfo("GEORADIUS", -6, 1, 1, 1, key_function=_georadius_keys, **_OPTION),
+    CommandInfo(
+        "GEORADIUSBYMEMBER", -5, 1, 1, 1, key_function=_georadius_keys, **_OPTION
+    ),
+    CommandInfo("GEORADIUSBYMEMBER_RO", -5, 1, 1, 1),
+    CommandInfo("GEORADIUS_RO", -6, 1, 1, 1),
+    CommandInfo("GEOSEARCH", -7, 1, 1, 1),
+    CommandInfo("GEOSEARCHSTORE", -8, 1, 2, 1, **_FIRST),
     # Streams.
-    _entry("XACK", -4, 1, 1, 1, **_W),
-    _entry("XADD", -5, 1, 1, 1, **_ALL),
-    _entry("XAUTOCLAIM", -6, 1, 1, 1, **_W),
-    _entry("XCLAIM", -6, 1, 1, 1, **_W),
-    _entry("XDEL", -3, 1, 1, 1, **_W),
-    _entry("XGROUP CREATE", -5, 2, 2, 1, **_ALL),
-    _entry("XGROUP CREATECONSUMER", 5, 2, 2, 1, **_W),
-    _entry("XGROUP DELCONSUMER", 5, 2, 2, 1, **_W),
-    _entry("XGROUP DESTROY", 4, 2, 2, 1, **_W),
-    _entry("XGROUP SETID", -5, 2, 2, 1, **_W),
-    _entry("XINFO CONSUMERS", 4, 2, 2, 1),
-    _entry("XINFO GROUPS", 3, 2, 2, 1),
-    _entry("XINFO STREAM", -3, 2, 2, 1),
-    _entry("XLEN", 2, 1, 1, 1),
-    _entry("XPENDING", -3, 1, 1, 1),
-    _entry("XRANGE", -4, 1, 1, 1),
-    _entry("XREAD", -4, key_function=_stream_keys, blocking=True),
-    _entry("XREADGROUP", -7, key_function=_stream_keys, write=True, blocking=True),
-    _entry("XREVRANGE", -4, 1, 1, 1),
-    _entry("XSETID", -3, 1, 1, 1, **_W),
-    _entry("XTRIM", -4, 1, 1, 1, **_W),
+    CommandInfo("XACK", -4, 1, 1, 1, **_W),
+    CommandInfo("XADD", -5, 1, 1, 1, **_ALL),
+    CommandInfo("XAUTOCLAIM", -6, 1, 1, 1, **_W),
+    CommandInfo("XCLAIM", -6, 1, 1, 1, **_W),
+    CommandInfo("XDEL", -3, 1, 1, 1, **_W),
+    CommandInfo("XGROUP CREATE", -5, 2, 2, 1, **_ALL),
+    CommandInfo("XGROUP CREATECONSUMER", 5, 2, 2, 1, **_W),
+    CommandInfo("XGROUP DELCONSUMER", 5, 2, 2, 1, **_W),
+    CommandInfo("XGROUP DESTROY", 4, 2, 2, 1, **_W),
+    CommandInfo("XGROUP SETID", -5, 2, 2, 1, **_W),
+    CommandInfo("XINFO CONSUMERS", 4, 2, 2, 1),
+    CommandInfo("XINFO GROUPS", 3, 2, 2, 1),
+    CommandInfo("XINFO STREAM", -3, 2, 2, 1),
+    CommandInfo("XLEN", 2, 1, 1, 1),
+    CommandInfo("XPENDING", -3, 1, 1, 1),
+    CommandInfo("XRANGE", -4, 1, 1, 1),
+    CommandInfo("XREAD", -4, key_function=_stream_keys, blocking=True),
+    CommandInfo("XREADGROUP", -7, key_function=_stream_keys, write=True, blocking=True),
+    CommandInfo("XREVRANGE", -4, 1, 1, 1),
+    CommandInfo("XSETID", -3, 1, 1, 1, **_W),
+    CommandInfo("XTRIM", -4, 1, 1, 1, **_W),
     # Scripts and functions.
-    _entry("EVAL", -3, key_function=_numkeys_at(2), **_SCRIPT),
-    _entry("EVALSHA", -3, key_function=_numkeys_at(2), **_SCRIPT),
-    _entry("EVALSHA_RO", -3, key_function=_numkeys_at(2), **_SCRIPT),
-    _entry("EVAL_RO", -3, key_function=_numkeys_at(2), **_SCRIPT),
-    _entry("FCALL", -3, key_function=_numkeys_at(2), **_SCRIPT),
-    _entry("FCALL_RO", -3, key_function=_numkeys_at(2), **_SCRIPT),
-    _entry("SCRIPT EXISTS", -3),
-    _entry("SCRIPT LOAD", 3),
+    CommandInfo("EVAL", -3, key_function=_numkeys_at(2), script=True),
+    CommandInfo("EVALSHA", -3, key_function=_numkeys_at(2), script=True),
+    CommandInfo("EVALSHA_RO", -3, key_function=_numkeys_at(2), script=True),
+    CommandInfo("EVAL_RO", -3, key_function=_numkeys_at(2), script=True),
+    CommandInfo("FCALL", -3, key_function=_numkeys_at(2), script=True),
+    CommandInfo("FCALL_RO", -3, key_function=_numkeys_at(2), script=True),
+    CommandInfo("SCRIPT EXISTS", -3),
+    CommandInfo("SCRIPT LOAD", 3),
     # Transactions.
-    _entry("DISCARD", 1),
-    _entry("EXEC", 1),
-    _entry("MULTI", 1),
-    _entry("UNWATCH", 1),
-    _entry("WATCH", -2, 1, -1, 1),
+    CommandInfo("DISCARD", 1),
+    CommandInfo("EXEC", 1),
+    CommandInfo("MULTI", 1),
+    CommandInfo("UNWATCH", 1),
+    CommandInfo("WATCH", -2, 1, -1, 1),
     # Pub/sub and connection checks.
-    _entry("ECHO", 2),
-    _entry("PING", -1),
-    _entry("PUBLISH", 3),
-    _entry("TIME", 1),
+    CommandInfo("ECHO", 2),
+    CommandInfo("PING", -1),
+    CommandInfo("PUBLISH", 3),
+    CommandInfo("TIME", 1),
 ]
 
 COMMANDS: Mapping[str, CommandInfo] = MappingProxyType({e.name: e for e in _ENTRIES})
@@ -410,105 +406,7 @@ The supported commands, by upper case name. A subcommand is part of the name,
 after one space: `"XGROUP CREATE"`.
 """
 
-UNSUPPORTED_COMMANDS: frozenset[str] = frozenset(
-    [
-        # A container name refuses each of its subcommands.
-        "ACL",
-        "CLIENT",
-        "CLUSTER",
-        "COMMAND",
-        "CONFIG",
-        "FUNCTION",
-        "LATENCY",
-        "MODULE",
-        "PUBSUB",
-        "SENTINEL",
-        "SLOWLOG",
-        # Subcommands of containers that also have supported subcommands.
-        "MEMORY DOCTOR",
-        "MEMORY HELP",
-        "MEMORY MALLOC-STATS",
-        "MEMORY PURGE",
-        "MEMORY STATS",
-        "OBJECT HELP",
-        "SCRIPT DEBUG",
-        "SCRIPT FLUSH",
-        "SCRIPT HELP",
-        "SCRIPT KILL",
-        "SCRIPT SHOW",
-        "XGROUP HELP",
-        "XINFO HELP",
-        # Server admin, persistence and replication.
-        "BGREWRITEAOF",
-        "BGSAVE",
-        "DEBUG",
-        "FAILOVER",
-        "FLUSHALL",
-        "FLUSHDB",
-        "INFO",
-        "LASTSAVE",
-        "LOLWUT",
-        "MIGRATE",
-        "MONITOR",
-        "PFDEBUG",
-        "PFSELFTEST",
-        "PSYNC",
-        "REPLCONF",
-        "REPLICAOF",
-        "RESTORE-ASKING",
-        "ROLE",
-        "SAVE",
-        "SHUTDOWN",
-        "SLAVEOF",
-        "SWAPDB",
-        "SYNC",
-        "WAIT",
-        "WAITAOF",
-        # Connection state.
-        "ASKING",
-        "AUTH",
-        "HELLO",
-        "QUIT",
-        "READONLY",
-        "READWRITE",
-        "RESET",
-        "SELECT",
-        # Subscriptions.
-        "PSUBSCRIBE",
-        "PUNSUBSCRIBE",
-        "SPUBLISH",
-        "SSUBSCRIBE",
-        "SUBSCRIBE",
-        "SUNSUBSCRIBE",
-        "UNSUBSCRIBE",
-        # Removed from the server in Redis 7.
-        "STRALGO",
-    ]
-)
-"""
-Admin and other commands the use case client refuses, by upper case name.
-"""
-
-CONTAINER_COMMANDS: frozenset[str] = frozenset(
-    [
-        "ACL",
-        "CLIENT",
-        "CLUSTER",
-        "COMMAND",
-        "CONFIG",
-        "FUNCTION",
-        "LATENCY",
-        "MEMORY",
-        "MODULE",
-        "OBJECT",
-        "PUBSUB",
-        "SCRIPT",
-        "SENTINEL",
-        "SLOWLOG",
-        "XGROUP",
-        "XINFO",
-    ]
-)
+CONTAINER_COMMANDS = frozenset(n.split()[0] for n in COMMANDS if " " in n)
 """
 Commands whose second argument is a subcommand.
 """
@@ -551,11 +449,9 @@ def lookup_command(args: Sequence[object]) -> CommandInfo:
     """
     name = command_name(args)
     entry = COMMANDS.get(name)
-    if entry is not None:
-        return entry
-    if name in UNSUPPORTED_COMMANDS or name.split(" ")[0] in UNSUPPORTED_COMMANDS:
+    if entry is None:
         raise UnsupportedCommandError(f"redis command {name!r} is not supported")
-    raise UnsupportedCommandError(f"redis command {name!r} is unknown")
+    return entry
 
 
 def key_positions(entry: CommandInfo, args: Sequence[object]) -> list[int]:
@@ -572,14 +468,6 @@ def key_positions(entry: CommandInfo, args: Sequence[object]) -> list[int]:
     return list(range(entry.first_key, last + 1, entry.step))
 
 
-def get_keys(entry: CommandInfo, args: Sequence[object]) -> list[object]:
-    """
-    The keys of one call.
-    """
-    words = normalize_args(args)
-    return [words[i] for i in key_positions(entry, args)]
-
-
 def created_key_positions(entry: CommandInfo, args: Sequence[object]) -> list[int]:
     """
     The positions of the keys one call may create, as indexes into
@@ -590,7 +478,7 @@ def created_key_positions(entry: CommandInfo, args: Sequence[object]) -> list[in
     is read: `XADD NOMKSTREAM`, `XGROUP CREATE` with no `MKSTREAM` and
     `BITFIELD GET` create no key, but their key is returned.
     """
-    if not entry.creates_key:
+    if entry.created_keys is None:
         return []
     positions = key_positions(entry, args)
     if entry.created_keys == "all":

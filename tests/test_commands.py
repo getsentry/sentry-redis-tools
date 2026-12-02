@@ -10,12 +10,11 @@ from sentry_redis_tools import UnsupportedCommandError
 from sentry_redis_tools.clients import RedisCluster
 from sentry_redis_tools.commands import (
     COMMANDS,
-    UNSUPPORTED_COMMANDS,
     command_name,
     created_key_positions,
-    get_keys,
     key_positions,
     lookup_command,
+    normalize_args,
 )
 
 # The Valkey node from `make redis-cluster`. Its version is pinned in
@@ -24,7 +23,8 @@ SERVER_PORT = 16379
 
 
 def _keys(*args: object) -> list[object]:
-    return get_keys(lookup_command(args), args)
+    words = normalize_args(args)
+    return [words[i] for i in key_positions(lookup_command(args), args)]
 
 
 # Key positions.
@@ -79,68 +79,6 @@ def test_key_positions_count_the_subcommand() -> None:
 
 # TTL flags.
 
-CREATES_KEY = [
-    "SET",
-    "RESTORE",
-    "GETSET",
-    "INCR",
-    "HSET",
-    "SADD",
-    "ZADD",
-    "RPUSH",
-    "PFADD",
-    "XADD",
-    "SDIFFSTORE",
-    "SINTERSTORE",
-    "SUNIONSTORE",
-    "ZDIFFSTORE",
-    "ZINTERSTORE",
-    "ZUNIONSTORE",
-    "ZRANGESTORE",
-    "GEOSEARCHSTORE",
-    "BITOP",
-    "LMOVE",
-    "BLMOVE",
-    "RPOPLPUSH",
-    "BRPOPLPUSH",
-    "SMOVE",
-    "SORT",
-    "GEORADIUS",
-    "GEORADIUSBYMEMBER",
-]
-
-DOES_NOT_CREATE_KEY = [
-    "SETEX",
-    "PSETEX",
-    "DEL",
-    "UNLINK",
-    "EXPIRE",
-    "EXPIREAT",
-    "PEXPIRE",
-    "PEXPIREAT",
-    "PERSIST",
-    "LPOP",
-    "RPOP",
-    "SPOP",
-    "ZPOPMIN",
-    "ZPOPMAX",
-    "BLPOP",
-    "BRPOP",
-    "LMPOP",
-    "SREM",
-    "ZREM",
-    "LREM",
-    "HDEL",
-    "LTRIM",
-    "LSET",
-    "XDEL",
-    "XTRIM",
-    "RENAME",
-    "RENAMENX",
-    "MOVE",
-    "COPY",
-]
-
 SETS_TTL = [
     "SET",
     "RESTORE",
@@ -154,19 +92,22 @@ SETS_TTL = [
 ]
 
 
-@pytest.mark.parametrize("name", CREATES_KEY)
-def test_creates_key(name: str) -> None:
-    assert COMMANDS[name].creates_key
-
-
-@pytest.mark.parametrize("name", DOES_NOT_CREATE_KEY)
-def test_does_not_create_key(name: str) -> None:
-    assert not COMMANDS[name].creates_key
-
-
-@pytest.mark.parametrize("name", SETS_TTL)
-def test_sets_ttl(name: str) -> None:
-    assert COMMANDS[name].sets_ttl
+@pytest.mark.parametrize(
+    "kind, names",
+    [
+        (
+            "first",
+            "BITOP GEOSEARCHSTORE PFMERGE SDIFFSTORE SINTERSTORE SUNIONSTORE "
+            "ZDIFFSTORE ZINTERSTORE ZRANGESTORE ZUNIONSTORE",
+        ),
+        ("last", "BLMOVE BRPOPLPUSH LMOVE RPOPLPUSH SMOVE"),
+        ("option", "GEORADIUS GEORADIUSBYMEMBER SORT"),
+    ],
+)
+def test_created_keys_kind(kind: str, names: str) -> None:
+    assert {n for n, e in COMMANDS.items() if e.created_keys == kind} == set(
+        names.split()
+    )
 
 
 def test_only_the_ttl_commands_set_a_ttl() -> None:
@@ -186,12 +127,6 @@ def test_scripts() -> None:
         "FCALL",
         "FCALL_RO",
     }
-
-
-def test_created_keys_is_set_only_for_key_creating_commands() -> None:
-    for entry in COMMANDS.values():
-        assert entry.creates_key == (entry.created_keys is not None), entry.name
-        assert not entry.creates_key or entry.write, entry.name
 
 
 # Created keys.
@@ -254,7 +189,7 @@ def test_del_creates_no_key() -> None:
 )
 def test_lookup_forms_find_the_same_entry(args: tuple[object, ...]) -> None:
     assert lookup_command(args) is COMMANDS["XGROUP CREATE"]
-    assert get_keys(lookup_command(args), args) in (["k"], [b"k"])
+    assert _keys(*args) in (["k"], [b"k"])
 
 
 def test_lookup_ignores_case_and_type() -> None:
@@ -271,23 +206,14 @@ def test_lookup_ignores_case_and_type() -> None:
         ("SUBSCRIBE", "channel"),
         ("SCRIPT", "FLUSH"),
         ("MEMORY", "STATS"),
+        ("NOSUCHCOMMAND", "k"),
+        ("XGROUP", "NOSUCH"),
     ],
 )
 def test_unsupported_command_raises(args: tuple[object, ...]) -> None:
     with pytest.raises(UnsupportedCommandError, match="is not supported") as e:
         lookup_command(args)
     assert command_name(args) in str(e.value)
-
-
-@pytest.mark.parametrize("args", [("NOSUCHCOMMAND", "k"), ("XGROUP", "NOSUCH")])
-def test_unknown_command_raises(args: tuple[object, ...]) -> None:
-    with pytest.raises(UnsupportedCommandError, match="is unknown") as e:
-        lookup_command(args)
-    assert command_name(args) in str(e.value)
-
-
-def test_no_command_is_both_supported_and_unsupported() -> None:
-    assert not set(COMMANDS) & UNSUPPORTED_COMMANDS
 
 
 def test_import_does_not_load_redis() -> None:
@@ -320,6 +246,25 @@ def _text(value: Any) -> Any:
     return value.decode() if isinstance(value, bytes) else value
 
 
+# The server flag `denyoom` (the command can use more memory) matches
+# "can create a key with no TTL", except here.
+DENYOOM_EXCEPTIONS = {
+    # These set or keep a TTL.
+    "COPY",
+    "PSETEX",
+    "SETEX",
+    # These grow or change an existing key only.
+    "LINSERT",
+    "LPUSHX",
+    "LSET",
+    "RPUSHX",
+    "XGROUP CREATECONSUMER",
+    "XSETID",
+    # Creates its destination, but the server does not flag it.
+    "SMOVE",
+}
+
+
 @pytest.mark.parametrize("name", sorted(COMMANDS))
 def test_entry_matches_command_info(connection: Any, name: str) -> None:
     entry = COMMANDS[name]
@@ -334,9 +279,11 @@ def test_entry_matches_command_info(connection: Any, name: str) -> None:
         last_key,
         step,
     )
+    creates_key = ("denyoom" in flags) != (name in DENYOOM_EXCEPTIONS)
+    assert (entry.created_keys is not None) == creates_key
     assert entry.write == ("write" in flags)
     assert entry.blocking == ("blocking" in flags)
-    assert (entry.key_function is not None) == ("movablekeys" in flags)
+    assert (name in KEY_FUNCTION_SAMPLES) == ("movablekeys" in flags)
 
 
 # Sample calls for each command with a key function.
@@ -381,11 +328,6 @@ KEY_FUNCTION_SAMPLES: dict[str, list[tuple[object, ...]]] = {
     "ZUNION": [("ZUNION", 2, "a", "b")],
     "ZUNIONSTORE": [("ZUNIONSTORE", "d", 2, "a", "b", "WEIGHTS", 1, 2)],
 }
-
-
-def test_each_key_function_has_samples() -> None:
-    with_function = {n for n, e in COMMANDS.items() if e.key_function is not None}
-    assert with_function == set(KEY_FUNCTION_SAMPLES)
 
 
 @pytest.mark.parametrize(
@@ -476,6 +418,64 @@ METHOD_COMMANDS = {
     "xpending_range": "XPENDING",
 }
 
+# Commands of client methods that the use case client refuses.
+UNSUPPORTED_COMMANDS = frozenset(
+    [
+        # A container name refuses each of its subcommands.
+        "ACL",
+        "CLIENT",
+        "CLUSTER",
+        "COMMAND",
+        "CONFIG",
+        "FUNCTION",
+        "LATENCY",
+        "MODULE",
+        "PUBSUB",
+        "SENTINEL",
+        "SLOWLOG",
+        # Subcommands of containers that also have supported subcommands.
+        "MEMORY DOCTOR",
+        "MEMORY HELP",
+        "MEMORY MALLOC-STATS",
+        "MEMORY PURGE",
+        "MEMORY STATS",
+        "SCRIPT DEBUG",
+        "SCRIPT FLUSH",
+        "SCRIPT KILL",
+        # Server admin, persistence and replication.
+        "BGREWRITEAOF",
+        "BGSAVE",
+        "DEBUG",
+        "FAILOVER",
+        "FLUSHALL",
+        "FLUSHDB",
+        "INFO",
+        "LASTSAVE",
+        "LOLWUT",
+        "MIGRATE",
+        "PSYNC",
+        "REPLICAOF",
+        "ROLE",
+        "SAVE",
+        "SHUTDOWN",
+        "SLAVEOF",
+        "SWAPDB",
+        "SYNC",
+        "WAIT",
+        "WAITAOF",
+        # Connection state.
+        "AUTH",
+        "HELLO",
+        "QUIT",
+        "READONLY",
+        "READWRITE",
+        "RESET",
+        "SELECT",
+        # Removed from the server in Redis 7.
+        "STRALGO",
+    ]
+)
+
 CLIENT_CLASSES = [redis.Redis, RedisCluster]
 
 
@@ -489,17 +489,13 @@ def test_each_client_method_has_an_entry(cls: type) -> None:
     for method, _ in inspect.getmembers(cls, callable):
         if method.startswith("_") or method in HELPERS:
             continue
+        # The whole command must match, so `get_foo` does not pass as `GET`.
         command = _method_command(method)
-        name = command_name((command,))
-        if name in COMMANDS:
-            # The whole command must match, so `get_foo` does not pass as `GET`.
-            if name != command:
-                missing.append(f"{method} ({command})")
+        if command in COMMANDS or command in UNSUPPORTED_COMMANDS:
             continue
-        try:
-            lookup_command((command,))
-        except UnsupportedCommandError as e:
-            if "is not supported" in str(e):
-                continue
+        # A container name refuses each of its subcommands.
+        container = command.split()[0]
+        if container not in COMMANDS and container in UNSUPPORTED_COMMANDS:
+            continue
         missing.append(f"{method} ({command})")
     assert missing == []
