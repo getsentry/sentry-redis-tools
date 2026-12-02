@@ -23,7 +23,8 @@ Flags are "may" flags. They are fixed per command, not per call:
   the source has no TTL, the key has none, also when it replaces a key with a
   TTL.
 - `sets_ttl`: the command can set a TTL (`SET` with `EX`, the `EXPIRE`
-  family).
+  family). A check must read its options: `EXPIRE` with `XX` or `GT` sets no
+  TTL on a key that has none.
 - `removes_ttl`: the command can remove a TTL and keep the value (`PERSIST`,
   `GETEX` with `PERSIST`). Not set for commands that overwrite the key, such
   as `SET` or a `*STORE` command, although these also remove its TTL. `GETEX`
