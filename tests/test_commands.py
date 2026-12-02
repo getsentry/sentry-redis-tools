@@ -197,12 +197,9 @@ def test_created_keys_is_set_only_for_key_creating_commands() -> None:
 # Created keys.
 
 
-def _created(*args: object) -> list[object] | None:
+def _created(*args: object) -> list[object]:
     entry = lookup_command(args)
-    positions = created_key_positions(entry, args)
-    if positions is None:
-        return None
-    return [args[i] for i in positions]
+    return [args[i] for i in created_key_positions(entry, args)]
 
 
 def test_zunionstore_creates_only_the_destination() -> None:
@@ -221,8 +218,21 @@ def test_mset_creates_each_key() -> None:
     assert _created("MSET", "a", 1, "b", 2) == ["a", "b"]
 
 
-def test_sort_store_is_option_based() -> None:
-    assert _created("SORT", "k", "STORE", "d") is None
+@pytest.mark.parametrize(
+    "args",
+    [
+        ("SORT", "k", "STORE", "d"),
+        ("GEORADIUS", "k", 1, 2, 3, "km", "STORE", "d"),
+        ("GEORADIUSBYMEMBER", "k", "m", 3, "km", "STOREDIST", "d"),
+    ],
+)
+def test_store_option_creates_only_the_destination(args: tuple[object, ...]) -> None:
+    assert _created(*args) == ["d"]
+
+
+@pytest.mark.parametrize("args", [("SORT", "k"), ("GEORADIUS", "k", 1, 2, 3, "km")])
+def test_no_store_option_creates_no_key(args: tuple[object, ...]) -> None:
+    assert _created(*args) == []
 
 
 def test_del_creates_no_key() -> None:
