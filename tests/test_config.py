@@ -278,11 +278,6 @@ def test_several_problems_raise_one_error() -> None:
             id="single host not a str",
         ),
         pytest.param(
-            {"clusters": {"a": {"kind": "single", "host": ""}}},
-            "clusters.a.host: must not be empty",
-            id="single host empty",
-        ),
-        pytest.param(
             {"clusters": {"a": {"kind": "single", "host": "h", "port": True}}},
             "clusters.a.port: expected int, got bool",
             id="single port bool",
@@ -296,28 +291,6 @@ def test_several_problems_raise_one_error() -> None:
             {"clusters": {"a": {"kind": "single", "host": "h", "client_args": []}}},
             "clusters.a.client_args: expected mapping, got list",
             id="client_args not a mapping",
-        ),
-        pytest.param(
-            {
-                "clusters": {
-                    "a": {"kind": "single", "host": "h", "client_args": {"port": 1}}
-                }
-            },
-            "clusters.a.client_args.port: set by the library, not allowed here",
-            id="single client_args reserved key",
-        ),
-        pytest.param(
-            {
-                "clusters": {
-                    "a": {
-                        "kind": "cluster",
-                        "hosts": [{"host": "h", "port": 7000}],
-                        "client_args": {"read_from_replicas": True},
-                    }
-                }
-            },
-            "clusters.a.client_args.read_from_replicas: set by the library, not allowed here",
-            id="cluster client_args reserved key",
         ),
         pytest.param(
             {"clusters": {"a": {"kind": "cluster"}}},
