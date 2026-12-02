@@ -1,12 +1,34 @@
 import pytest
 
-from typing import Type
+from typing import Any, Iterator, Type
 from unittest import mock
 
 from redis.exceptions import BusyLoadingError, ConnectionError
+from sentry_redis_tools import get_client, override_config
 from sentry_redis_tools.retrying_cluster import ClusterError, RetryingRedisCluster
 
 from tests.conftest import initialize_redis_cluster
+
+
+@pytest.fixture(params=["direct", "get_client"])
+def make_client(request: pytest.FixtureRequest) -> Iterator[Any]:
+    """
+    Return a function that builds a `RetryingRedisCluster`, or a use case
+    client backed by one.
+    """
+    if request.param == "direct":
+        yield lambda: initialize_redis_cluster(cls=RetryingRedisCluster)
+        return
+    cluster = {"kind": "cluster", "hosts": [{"host": "127.0.0.1", "port": 16379}]}
+    with override_config({"clusters": {"default": cluster}}):
+
+        def make() -> Any:
+            client = get_client("test")
+            # Build the backing client, as `initialize_redis_cluster` does.
+            client.get("key")
+            return client
+
+        yield make
 
 
 @pytest.mark.parametrize(
@@ -19,8 +41,12 @@ from tests.conftest import initialize_redis_cluster
     ],
 )
 @mock.patch("sentry_redis_tools.clients.RedisCluster.execute_command")
-def test_basic(execute_command: mock.Mock, exception_cls: Type[Exception]) -> None:
-    client = initialize_redis_cluster(cls=RetryingRedisCluster)
+def test_basic(
+    execute_command: mock.Mock,
+    exception_cls: Type[Exception],
+    make_client: Any,
+) -> None:
+    client = make_client()
 
     execute_command.side_effect = exception_cls()
     execute_command.reset_mock()

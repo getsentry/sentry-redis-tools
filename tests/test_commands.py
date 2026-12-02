@@ -14,7 +14,7 @@ from sentry_redis_tools.commands import (
     lookup_command,
     normalize_args,
 )
-from sentry_redis_tools.redis_client import StrictRedisClient
+from sentry_redis_tools.redis_client import RedisClusterClient, StrictRedisClient
 
 # The Valkey node from `make redis-cluster`. Its version is pinned in
 # docker-compose.yml, so its `COMMAND INFO` answers do not change between runs.
@@ -467,7 +467,7 @@ UNSUPPORTED_COMMANDS = frozenset(
     ]
 )
 
-CLIENT_CLASSES = [redis.Redis, RedisCluster, StrictRedisClient]
+CLIENT_CLASSES = [redis.Redis, RedisCluster, StrictRedisClient, RedisClusterClient]
 
 
 def _method_command(method: str) -> str:
