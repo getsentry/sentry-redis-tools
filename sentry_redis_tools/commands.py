@@ -4,7 +4,7 @@ supports, and the set of commands it refuses.
 
 Each entry gives the key positions of a command and its flags. The client
 checks, `key_prefix`, the metrics, the TTL check and the delegator read this
-table, so none of them parse commands on their own.
+table, so none of them find keys on their own.
 
 Positions use the Redis convention, the same as `COMMAND INFO`: an index into
 the argument list where index 0 is the command name, a subcommand counts as an
@@ -14,17 +14,20 @@ key counts from the end.
 Flags are "may" flags. They are fixed per command, not per call:
 
 - `write`: the server flags the command `write` (copied from `COMMAND INFO`).
-- `creates_key`: the command can leave a new key with no TTL. `SETEX`,
-  `PSETEX`, `RENAME`, `RENAMENX`, `MOVE` and `COPY` cannot, because the key
-  always gets a TTL or keeps the TTL of its source.
+- `creates_key`: the command can leave a new key with no TTL. Not set for
+  `SETEX` and `PSETEX`, which always set a TTL, or for `RENAME`, `RENAMENX`,
+  `MOVE` and `COPY`, which give the key the TTL of its source. If the source
+  has no TTL, the key has none, also when it replaces a key with a TTL.
 - `created_keys`: which keys a `creates_key` command can create. `"all"` is
   every key, `"first"` is the first key only (the destination of a `*STORE`
   command), `"last"` is the last key only (the destination of a move), and
   `"option"` is the key after a `STORE` or `STOREDIST` option.
 - `sets_ttl`: the command can set a TTL (`SET` with `EX`, the `EXPIRE`
   family).
-- `removes_ttl`: the command can remove a TTL (`PERSIST`, `GETEX` with
-  `PERSIST`).
+- `removes_ttl`: the command can remove a TTL and keep the value (`PERSIST`,
+  `GETEX` with `PERSIST`). Not set for commands that overwrite the key, such
+  as `SET` or a `*STORE` command, although these also remove its TTL. `GETEX`
+  can also set a TTL, so a check must read its options.
 - `script`: the command runs a script or a function.
 - `blocking`: the server flags the command `blocking` (copied from
   `COMMAND INFO`).
@@ -577,24 +580,21 @@ def get_keys(entry: CommandInfo, args: Sequence[object]) -> list[object]:
     return [words[i] for i in key_positions(entry, args)]
 
 
-def created_key_positions(
-    entry: CommandInfo, args: Sequence[object]
-) -> Optional[list[int]]:
+def created_key_positions(entry: CommandInfo, args: Sequence[object]) -> list[int]:
     """
     The positions of the keys one call can create, as indexes into
     `normalize_args(args)`.
 
-    Returns `[]` for a command that cannot create a key, and `None` when the
-    created key depends on an option (`SORT ... STORE`, `GEORADIUS ...
-    STORE`): the caller reads the options.
+    Returns `[]` for a command that cannot create a key, and for `SORT` or
+    `GEORADIUS` with no `STORE` option.
     """
     if not entry.creates_key:
         return []
-    if entry.created_keys == "option":
-        return None
     positions = key_positions(entry, args)
-    if not positions or entry.created_keys == "all":
+    if entry.created_keys == "all":
         return positions
     if entry.created_keys == "first":
         return positions[:1]
+    if entry.created_keys == "option":
+        return positions[1:]
     return positions[-1:]
