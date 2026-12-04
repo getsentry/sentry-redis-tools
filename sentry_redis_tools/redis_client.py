@@ -14,11 +14,13 @@ Each command through this client basically does the same thing:
 from __future__ import annotations
 
 import threading
-from typing import Any, Callable, Mapping, NoReturn, Optional
+from typing import Any, Callable, Mapping, NoReturn, Optional, Sequence
+
+from redis.exceptions import TimeoutError
 
 from sentry_redis_tools import config as _config
 from sentry_redis_tools.clients import StrictRedis
-from sentry_redis_tools.commands import lookup_command
+from sentry_redis_tools.commands import COMMANDS, command_name, lookup_command
 from sentry_redis_tools.config import RedisClusterConfig, SingleClusterConfig
 from sentry_redis_tools.errors import (
     ConfigNotSetError,
@@ -151,12 +153,28 @@ class StrictRedisClient(RedisClient, StrictRedis):  # type: ignore
     """
 
 
+class _UseCaseFailoverRedis(FailoverRedis):
+    """
+    There are some circumstances where it's not safe to retry, e.g.
+    when retrying a write that would double-increment. This identifies
+    those specific commands and prevents retries for them.
+    """
+
+    def _should_retry(self, error: Exception, args: Sequence[Any]) -> bool:
+        if not isinstance(error, TimeoutError):
+            return True
+        entry = COMMANDS.get(command_name(args))
+        if entry is None:
+            return False
+        return not (entry.write or entry.script or entry.blocking)
+
+
 def _build_backing(cluster: SingleClusterConfig, decode_responses: bool) -> Any:
     """
     Build the backing client of a cluster. Base arguments are merged under
     `client_args`.
     """
-    return FailoverRedis(
+    return _UseCaseFailoverRedis(
         **{
             **_BASE_ARGS,
             **cluster.client_args,

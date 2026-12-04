@@ -4,6 +4,7 @@ import os
 import socket
 from dataclasses import dataclass
 from typing import Any, Iterator, Union
+from unittest import mock
 
 import pytest
 import redis
@@ -209,6 +210,49 @@ def test_single_connects_on_the_first_command() -> None:
         assert client._backing.client is None
         with pytest.raises(redis.ConnectionError):
             client.get("k")
+
+
+# Retries.
+
+
+@pytest.mark.parametrize(
+    "args, sends",
+    [
+        (("GET", "k"), 4),
+        (("INCR", "k"), 1),
+        (("EVAL", "return 1", 0), 1),
+        (("BLPOP", "k", 10), 1),
+        (("XREAD", "BLOCK", 10000, "STREAMS", "s", "$"), 1),
+    ],
+)
+@mock.patch("time.sleep")
+def test_timeout_resends_only_safe_commands(
+    time_sleep: mock.Mock, args: tuple[Any, ...], sends: int
+) -> None:
+    cluster = {**SINGLE, "client_args": {"_retries": 3}}
+    with override_config({"clusters": {"default": cluster}}):
+        client = get_client("a")
+        with mock.patch(
+            "redis.StrictRedis.execute_command", side_effect=redis.TimeoutError()
+        ) as execute_command:
+            with pytest.raises(redis.TimeoutError):
+                client.execute_command(*args)
+    assert execute_command.call_count == sends
+
+
+@pytest.mark.parametrize("error", [redis.ConnectionError, redis.ReadOnlyError])
+@mock.patch("time.sleep")
+def test_write_resent_after_failover_errors(
+    time_sleep: mock.Mock, error: type[Exception]
+) -> None:
+    cluster = {**SINGLE, "client_args": {"_retries": 3}}
+    with override_config({"clusters": {"default": cluster}}):
+        client = get_client("a")
+        with mock.patch(
+            "redis.StrictRedis.execute_command", side_effect=[error(), 1]
+        ) as execute_command:
+            assert client.incr("k") == 1
+    assert execute_command.call_count == 2
 
 
 # Refused commands and helpers.
