@@ -3,15 +3,23 @@ Maps use-case names to clusters and describes each cluster
 """
 
 import json
+from contextlib import contextmanager
 from dataclasses import dataclass, field
-from types import MappingProxyType
-from typing import Any, Literal, Mapping, Optional, Union
+from typing import (
+    Any,
+    Iterable,
+    Iterator,
+    Literal,
+    Mapping,
+    Optional,
+    Union,
+    get_args,
+)
+
+from sentry_redis_tools.errors import InvalidConfigError
+from sentry_redis_tools.metrics import Metrics
 
 TtlPolicy = Literal["enforce", "report"]
-
-
-def _empty_mapping() -> Mapping[str, Any]:
-    return MappingProxyType({})
 
 
 @dataclass(frozen=True)
@@ -36,7 +44,7 @@ class SingleClusterConfig:
     host: str
     port: int = 6379
     db: int = 0
-    client_args: Mapping[str, Any] = field(default_factory=_empty_mapping)
+    client_args: Mapping[str, Any] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -50,7 +58,7 @@ class RedisClusterConfig:
 
     hosts: tuple[HostConfig, ...]
     readonly_mode: bool = False
-    client_args: Mapping[str, Any] = field(default_factory=_empty_mapping)
+    client_args: Mapping[str, Any] = field(default_factory=dict)
     key_prefix: Optional[str] = None
 
 
@@ -63,9 +71,216 @@ class UseCaseConfig:
     clusters: Mapping[str, ClusterConfig]
 
 
+@dataclass(frozen=True)
+class _State:
+    config: UseCaseConfig
+    use_cases: Optional[frozenset[str]] = None
+    metrics: Optional[Metrics] = None
+    ttl_policy: TtlPolicy = "enforce"
+    ttl_policy_overrides: Mapping[str, TtlPolicy] = field(default_factory=dict)
+
+
+_state: Optional[_State] = None
+
+
+def _get_state() -> Optional[_State]:
+    return _state
+
+
 def load_config_file(path: str) -> Any:
     """
     Read a JSON config file and return its parsed content (unvalidated)
     """
     with open(path) as f:
         return json.load(f)
+
+
+def set_config(
+    config: Mapping[str, Any],
+    *,
+    metrics: Optional[Metrics] = None,
+    use_cases: Optional[Iterable[str]] = None,
+    ttl_policy: TtlPolicy = "enforce",
+    ttl_policy_overrides: Optional[Mapping[str, TtlPolicy]] = None,
+) -> None:
+    """
+    Validate `config` and store it for the process.
+
+    - if `use_cases` is None, any name is allowed
+    - `ttl_policy_overrides` maps a use case to its own TTL policy
+    """
+    global _state
+    if isinstance(use_cases, str):
+        raise TypeError("use_cases must be an iterable of names, not a str")
+    problems: list[str] = []
+    allowed = None if use_cases is None else frozenset(map(str, use_cases))
+    overrides = {str(k): v for k, v in (ttl_policy_overrides or {}).items()}
+
+    parsed = _parse_config(config, allowed, problems)
+    _check_ttl_policy("ttl_policy", ttl_policy, problems)
+    for name, policy in overrides.items():
+        path = f"ttl_policy_overrides.{name}"
+        if allowed is not None and name not in allowed:
+            problems.append(f"{path}: use case is not in use_cases")
+        _check_ttl_policy(path, policy, problems)
+    if problems:
+        raise InvalidConfigError(problems)
+
+    _state = _State(parsed, allowed, metrics, ttl_policy, overrides)
+
+
+@contextmanager
+def override_config(
+    config: Mapping[str, Any],
+    *,
+    ttl_policy: Optional[TtlPolicy] = None,
+    ttl_policy_overrides: Optional[Mapping[str, TtlPolicy]] = None,
+) -> Iterator[None]:
+    """
+    Replace the process-wide config, keeping current use cases.
+    """
+    global _state
+    previous = _state
+    base = previous or _State(UseCaseConfig({}, {}))
+    set_config(
+        config,
+        metrics=base.metrics,
+        use_cases=base.use_cases,
+        ttl_policy=base.ttl_policy if ttl_policy is None else ttl_policy,
+        ttl_policy_overrides=(
+            base.ttl_policy_overrides
+            if ttl_policy_overrides is None
+            else ttl_policy_overrides
+        ),
+    )
+    try:
+        yield
+    finally:
+        _state = previous
+
+
+_REQUIRED = object()
+# Field name -> (type, default). `_REQUIRED` marks a field with no default.
+_Fields = Mapping[str, tuple[type, Any]]
+
+_CONFIG_FIELDS: _Fields = {"clusters": (Mapping, _REQUIRED), "routes": (Mapping, {})}
+_HOST_FIELDS: _Fields = {"host": (str, _REQUIRED), "port": (int, _REQUIRED)}
+_SINGLE_FIELDS: _Fields = {
+    "host": (str, _REQUIRED),
+    "port": (int, 6379),
+    "db": (int, 0),
+    "client_args": (Mapping, {}),
+}
+_CLUSTER_FIELDS: _Fields = {
+    "hosts": (list, _REQUIRED),
+    "readonly_mode": (bool, False),
+    "client_args": (Mapping, {}),
+    "key_prefix": (str, None),
+}
+
+
+def _check_type(path: str, value: object, kind: type, problems: list[str]) -> bool:
+    # bool is a subclass of int, but `true` is not a valid port or db.
+    if isinstance(value, kind) and not (kind is int and isinstance(value, bool)):
+        return True
+    expected = "mapping" if kind is Mapping else kind.__name__
+    problems.append(f"{path}: expected {expected}, got {type(value).__name__}")
+    return False
+
+
+def _check_ttl_policy(path: str, value: object, problems: list[str]) -> None:
+    if value not in get_args(TtlPolicy):
+        problems.append(f"{path}: expected 'enforce' or 'report', got {value!r}")
+
+
+def _read_fields(
+    path: str, raw: object, fields: _Fields, problems: list[str]
+) -> dict[str, Any]:
+    """
+    The valid fields of `raw`, with defaults. A field with a problem is left out.
+    """
+    if not _check_type(path or "config", raw, Mapping, problems):
+        return {}
+    assert isinstance(raw, Mapping)
+    prefix = f"{path}." if path else ""
+    for key in raw:
+        if key not in fields:
+            problems.append(f"{prefix or 'config.'}{key}: unknown field")
+    values: dict[str, Any] = {}
+    for name, (kind, default) in fields.items():
+        if name in raw:
+            if _check_type(f"{prefix}{name}", raw[name], kind, problems):
+                values[name] = raw[name]
+        elif default is _REQUIRED:
+            problems.append(f"{prefix}{name}: missing required field")
+        else:
+            values[name] = default
+    if "client_args" in values:
+        values["client_args"] = dict(values["client_args"])
+    return values
+
+
+def _parse_config(
+    raw: object, use_cases: Optional[frozenset[str]], problems: list[str]
+) -> UseCaseConfig:
+    values = _read_fields("", raw, _CONFIG_FIELDS, problems)
+    raw_clusters = values.get("clusters")
+    routes = values.get("routes")
+
+    clusters: dict[str, ClusterConfig] = {}
+    for name, entry in (raw_clusters or {}).items():
+        cluster = _parse_cluster(f"clusters.{name}", entry, problems)
+        if cluster is not None:
+            clusters[name] = cluster
+
+    for use_case, cluster_name in (routes or {}).items():
+        path = f"routes.{use_case}"
+        if use_cases is not None and use_case not in use_cases:
+            problems.append(f"{path}: use case is not in use_cases")
+        if _check_type(path, cluster_name, str, problems):
+            if raw_clusters is not None and cluster_name not in raw_clusters:
+                problems.append(f"{path}: route to missing cluster {cluster_name!r}")
+
+    # With no `default` cluster, every known use case needs a route.
+    if use_cases is not None and routes is not None and raw_clusters is not None:
+        if "default" not in raw_clusters:
+            for use_case in sorted(use_cases - set(routes)):
+                problems.append(f"routes.{use_case}: no route and no 'default' cluster")
+
+    return UseCaseConfig(routes=dict(routes or {}), clusters=clusters)
+
+
+def _parse_cluster(
+    path: str, raw: object, problems: list[str]
+) -> Optional[ClusterConfig]:
+    before = len(problems)
+    if not _check_type(path, raw, Mapping, problems):
+        return None
+    assert isinstance(raw, Mapping)
+    rest = {key: value for key, value in raw.items() if key != "kind"}
+    if "kind" not in raw:
+        problems.append(f"{path}.kind: missing required field")
+        return None
+    kind = raw["kind"]
+    if not _check_type(f"{path}.kind", kind, str, problems):
+        return None
+
+    if kind == "single":
+        values = _read_fields(path, rest, _SINGLE_FIELDS, problems)
+        return SingleClusterConfig(**values) if len(problems) == before else None
+    if kind == "cluster":
+        values = _read_fields(path, rest, _CLUSTER_FIELDS, problems)
+        hosts = [
+            _read_fields(f"{path}.hosts[{i}]", entry, _HOST_FIELDS, problems)
+            for i, entry in enumerate(values.get("hosts", []))
+        ]
+        if values.get("hosts") == []:
+            problems.append(f"{path}.hosts: must have at least 1 entry")
+        if "{" in (values.get("key_prefix") or ""):
+            problems.append(f"{path}.key_prefix: must not contain '{{'")
+        if len(problems) > before:
+            return None
+        values["hosts"] = tuple(HostConfig(**host) for host in hosts)
+        return RedisClusterConfig(**values)
+    problems.append(f"{path}.kind: unknown kind {kind!r}")
+    return None
