@@ -24,8 +24,12 @@ from sentry_redis_tools import (
 )
 from sentry_redis_tools import config as config_module
 from sentry_redis_tools import redis_client as redis_client_module
-from sentry_redis_tools.redis_client import _key_slot
 from tests.conftest import initialize_redis_cluster
+
+try:
+    from redis.exceptions import RedisClusterException
+except ImportError:
+    from rediscluster.exceptions import RedisClusterException
 
 # The single Redis from docker-compose.yml. Set the environment variable to
 # run against another server, for example when port 6379 holds other data.
@@ -300,14 +304,9 @@ def test_helpers_wait_for_infreng_1084(
     assert builds.calls == 0
 
 
-# The slot function.
-
-
-def test_key_slot_matches_the_server() -> None:
+def test_cross_slot_keys_are_in_different_slots() -> None:
     plain = initialize_redis_cluster()
-    for key in ["a", "b", "c", "{u}a", "x{u}y", "{}a", "{u", "prefix:a", "é"]:
-        assert _key_slot(key.encode()) == plain.cluster_keyslot(key), key
-    slots = {_key_slot(key.encode()) for key in CROSS_SLOT_KEYS}
+    slots = {plain.cluster_keyslot(key) for key in CROSS_SLOT_KEYS}
     assert len(slots) == len(CROSS_SLOT_KEYS)
 
 
@@ -318,6 +317,7 @@ def test_key_slot_matches_the_server() -> None:
 class Case:
     client: Any
     decode: bool
+    kind: str
 
     def t(self, value: str) -> Union[str, bytes]:
         """
@@ -340,7 +340,7 @@ def case(request: pytest.FixtureRequest) -> Iterator[Case]:
     _flush(kind)
     cluster = SINGLE if kind == "single" else CLUSTER
     with override_config({"clusters": {"default": cluster}}):
-        yield Case(get_client("test", decode_responses=decode), decode)
+        yield Case(get_client("test", decode_responses=decode), decode, kind)
 
 
 def test_strings(case: Case) -> None:
@@ -419,17 +419,11 @@ def test_hyperloglog(case: Case) -> None:
     assert c.pfcount("hll") == 3
 
 
-def test_mset_and_mget_cross_slot(case: Case) -> None:
+def test_mset_and_mget_same_slot(case: Case) -> None:
     c = case.client
-    assert c.mset({key: f"v{key}" for key in CROSS_SLOT_KEYS})
-    assert c.mget(["c", "missing", "a", "b"]) == [
-        case.t("vc"),
-        None,
-        case.t("va"),
-        case.t("vb"),
-    ]
-    assert c.mget("a", "b") == [case.t("va"), case.t("vb")]
-    assert c.mget([]) == []
+    assert c.mset({"{u}a": "1", "{u}b": "2"})
+    assert c.mget(["{u}b", "{u}missing", "{u}a"]) == [case.t("2"), None, case.t("1")]
+    assert c.mget("{u}a", "{u}b") == [case.t("1"), case.t("2")]
 
 
 def test_msetnx_same_slot(case: Case) -> None:
@@ -439,37 +433,15 @@ def test_msetnx_same_slot(case: Case) -> None:
     assert c.mget(["{u}a", "{u}b", "{u}c"]) == [case.t("1"), case.t("2"), None]
 
 
-def test_mget_with_hash_tags(case: Case) -> None:
+def test_delete_unlink_exists_touch_cross_slot(case: Case) -> None:
     c = case.client
-    c.mset({"{u}a": "1", "c": "2", "{u}b": "3"})
-    assert c.mget(["{u}a", "c", "{u}b"]) == [case.t("1"), case.t("2"), case.t("3")]
-
-
-def test_delete_unlink_exists_cross_slot(case: Case) -> None:
-    c = case.client
-    c.mset({key: "v" for key in CROSS_SLOT_KEYS})
+    for key in CROSS_SLOT_KEYS:
+        c.set(key, "v")
     assert c.exists(*CROSS_SLOT_KEYS, "missing") == 3
+    assert c.touch(*CROSS_SLOT_KEYS, "missing") == 3
     assert c.delete("a", "b", "missing") == 2
     assert c.unlink("c") == 1
     assert c.exists(*CROSS_SLOT_KEYS) == 0
-
-
-def test_rename_cross_slot_keeps_value_and_ttl(case: Case) -> None:
-    c = case.client
-    c.set("a", "\x00\xff binary", ex=100)
-    c.set("b", "old")
-    assert c.rename("a", "b")
-    assert c.get("b") == case.t("\x00\xff binary")
-    assert 0 < c.pttl("b") <= 100_000
-    assert c.exists("a") == 0
-
-
-def test_rename_cross_slot_with_no_ttl(case: Case) -> None:
-    c = case.client
-    c.rpush("a", "x", "y")
-    assert c.rename("a", "c")
-    assert c.lrange("c", 0, -1) == [case.t("x"), case.t("y")]
-    assert c.ttl("c") == -1
 
 
 def test_rename_same_slot(case: Case) -> None:
@@ -481,12 +453,66 @@ def test_rename_same_slot(case: Case) -> None:
 
 def test_rename_missing_key(case: Case) -> None:
     with pytest.raises(ResponseError):
-        case.client.rename("a", "b")
+        case.client.rename("{u}a", "{u}b")
+
+
+# Each call has keys in different slots.
+CROSS_SLOT_CALLS: dict[str, Any] = {
+    "execute_command": lambda c: c.execute_command("MGET", "a", "b"),
+    "mget": lambda c: c.mget(["a", "b"]),
+    "mset": lambda c: c.mset({"a": "1", "b": "2"}),
+    "msetnx": lambda c: c.msetnx({"a": "1", "b": "2"}),
+    "rename": lambda c: c.rename("a", "b"),
+    "renamenx": lambda c: c.renamenx("a", "b"),
+    "rpoplpush": lambda c: c.rpoplpush("a", "b"),
+    "brpoplpush": lambda c: c.brpoplpush("a", "b", 1),
+    "smove": lambda c: c.smove("a", "b", "x"),
+    "sdiff": lambda c: c.sdiff(["a", "b"]),
+    "sdiffstore": lambda c: c.sdiffstore("a", ["b"]),
+    "sinter": lambda c: c.sinter(["a", "b"]),
+    "sinterstore": lambda c: c.sinterstore("a", ["b"]),
+    "sunion": lambda c: c.sunion(["a", "b"]),
+    "sunionstore": lambda c: c.sunionstore("a", ["b"]),
+    "pfcount": lambda c: c.pfcount("a", "b"),
+    "pfmerge": lambda c: c.pfmerge("a", "b"),
+}
+
+
+@pytest.mark.parametrize("call", CROSS_SLOT_CALLS.values(), ids=CROSS_SLOT_CALLS.keys())
+def test_cross_slot_keys_raise_on_cluster(call: Any) -> None:
+    initialize_redis_cluster()
+    with override_config({"clusters": {"default": CLUSTER}}):
+        client = get_client("test")
+        client.set("a", "1")
+        with pytest.raises(RedisClusterException, match="same key slot"):
+            call(client)
+        assert client.get("a") == "1"
+        assert client.exists("b") == 0
+
+
+def test_nonatomic_cross_slot_on_cluster() -> None:
+    initialize_redis_cluster()
+    with override_config({"clusters": {"default": CLUSTER}}):
+        c = get_client("test")
+        assert c.mset_nonatomic({key: f"v{key}" for key in CROSS_SLOT_KEYS}) == [
+            True,
+            True,
+            True,
+        ]
+        assert c.mget_nonatomic(["c", "missing", "a"], "b") == [
+            "vc",
+            None,
+            "va",
+            "vb",
+        ]
+        assert c.mget_nonatomic([]) == []
+        assert c.mset_nonatomic({}) == []
 
 
 def test_scan_iter(case: Case) -> None:
     c = case.client
-    c.mset({key: "v" for key in CROSS_SLOT_KEYS})
+    for key in CROSS_SLOT_KEYS:
+        c.set(key, "v")
     assert sorted(c.scan_iter()) == [case.t(key) for key in CROSS_SLOT_KEYS]
     assert list(c.scan_iter(match="b*")) == [case.t("b")]
 
