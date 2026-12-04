@@ -110,6 +110,8 @@ def set_config(
     - `ttl_policy_overrides` maps a use case to its own TTL policy
     """
     global _state
+    if isinstance(use_cases, str):
+        raise TypeError("use_cases must be an iterable of names, not a str")
     problems: list[str] = []
     allowed = None if use_cases is None else frozenset(map(str, use_cases))
     overrides = {str(k): v for k, v in (ttl_policy_overrides or {}).items()}

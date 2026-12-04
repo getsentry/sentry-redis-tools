@@ -484,6 +484,15 @@ def test_override_config_rejects_bad_ttl_policy() -> None:
     assert config_module._get_state() is before
 
 
+def test_use_cases_rejects_str() -> None:
+    before = config_module._get_state()
+
+    with pytest.raises(TypeError):
+        set_config(_valid_config(), use_cases="ratelimits")
+
+    assert config_module._get_state() is before
+
+
 def test_use_cases_as_str_enum() -> None:
     class UseCase(StrEnum):
         RATELIMITS = "ratelimits"
