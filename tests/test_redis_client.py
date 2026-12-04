@@ -225,31 +225,33 @@ def test_single_connects_on_the_first_command() -> None:
         (("XREAD", "BLOCK", 10000, "STREAMS", "s", "$"), 1),
     ],
 )
+@pytest.mark.parametrize("error", [redis.TimeoutError, redis.ConnectionError])
 @mock.patch("time.sleep")
-def test_timeout_resends_only_safe_commands(
-    time_sleep: mock.Mock, args: tuple[Any, ...], sends: int
+def test_connection_errors_resend_only_safe_commands(
+    time_sleep: mock.Mock,
+    error: type[Exception],
+    args: tuple[Any, ...],
+    sends: int,
 ) -> None:
     cluster = {**SINGLE, "client_args": {"_retries": 3}}
     with override_config({"clusters": {"default": cluster}}):
         client = get_client("a")
         with mock.patch(
-            "redis.StrictRedis.execute_command", side_effect=redis.TimeoutError()
+            "redis.StrictRedis.execute_command", side_effect=error()
         ) as execute_command:
-            with pytest.raises(redis.TimeoutError):
+            with pytest.raises(error):
                 client.execute_command(*args)
     assert execute_command.call_count == sends
 
 
-@pytest.mark.parametrize("error", [redis.ConnectionError, redis.ReadOnlyError])
 @mock.patch("time.sleep")
-def test_write_resent_after_failover_errors(
-    time_sleep: mock.Mock, error: type[Exception]
-) -> None:
+def test_write_resent_after_read_only_error(time_sleep: mock.Mock) -> None:
     cluster = {**SINGLE, "client_args": {"_retries": 3}}
     with override_config({"clusters": {"default": cluster}}):
         client = get_client("a")
         with mock.patch(
-            "redis.StrictRedis.execute_command", side_effect=[error(), 1]
+            "redis.StrictRedis.execute_command",
+            side_effect=[redis.ReadOnlyError(), 1],
         ) as execute_command:
             assert client.incr("k") == 1
     assert execute_command.call_count == 2

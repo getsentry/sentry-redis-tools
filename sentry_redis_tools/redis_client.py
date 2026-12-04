@@ -16,7 +16,7 @@ from __future__ import annotations
 import threading
 from typing import Any, Callable, Mapping, NoReturn, Optional, Sequence
 
-from redis.exceptions import TimeoutError
+from redis.exceptions import ReadOnlyError
 
 from sentry_redis_tools import config as _config
 from sentry_redis_tools.clients import StrictRedis
@@ -164,7 +164,7 @@ class _UseCaseFailoverRedis(FailoverRedis):
     """
 
     def _should_retry(self, error: Exception, args: Sequence[Any]) -> bool:
-        if not isinstance(error, TimeoutError):
+        if isinstance(error, ReadOnlyError):
             return True
         entry = COMMANDS.get(command_name(args))
         if entry is None:
