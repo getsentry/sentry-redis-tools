@@ -1,16 +1,46 @@
+from contextlib import ExitStack
+from typing import Any, Callable, Iterator
+
 import pytest
 
 from redis.exceptions import ConnectionError, ReadOnlyError, TimeoutError
 
+from sentry_redis_tools import get_client, override_config
 from sentry_redis_tools.failover_redis import FailoverRedis
 
 from unittest import mock
 
 
+@pytest.fixture(params=["direct", "get_client"])
+def make_client(request: pytest.FixtureRequest) -> Iterator[Callable[..., Any]]:
+    """
+    Build a `FailoverRedis` with the given arguments, or a use case client
+    with the same arguments in `client_args`.
+    """
+    with ExitStack() as stack:
+
+        def make(**client_args: Any) -> Any:
+            if request.param == "direct":
+                return FailoverRedis(**client_args)
+            cluster = {
+                "kind": "single",
+                "host": "127.0.0.1",
+                "client_args": client_args,
+            }
+            stack.enter_context(override_config({"clusters": {"default": cluster}}))
+            return get_client("test")
+
+        yield make
+
+
 @mock.patch("redis.StrictRedis.execute_command")
 @mock.patch("time.sleep")
-def test_retries(time_sleep: mock.Mock, execute_command: mock.Mock) -> None:
-    client = FailoverRedis(_retries=5)
+def test_retries(
+    time_sleep: mock.Mock,
+    execute_command: mock.Mock,
+    make_client: Callable[..., Any],
+) -> None:
+    client = make_client(_retries=5)
     assert client._retries == 5
     execute_command.side_effect = ConnectionError()
     with pytest.raises(ConnectionError):
@@ -20,8 +50,12 @@ def test_retries(time_sleep: mock.Mock, execute_command: mock.Mock) -> None:
 
 @mock.patch("redis.StrictRedis.execute_command")
 @mock.patch("time.sleep")
-def test_recover(time_sleep: mock.Mock, execute_command: mock.Mock) -> None:
-    client = FailoverRedis(_retries=5)
+def test_recover(
+    time_sleep: mock.Mock,
+    execute_command: mock.Mock,
+    make_client: Callable[..., Any],
+) -> None:
+    client = make_client(_retries=5)
     assert client._retries == 5
     execute_command.side_effect = [
         ConnectionError(),
@@ -35,8 +69,12 @@ def test_recover(time_sleep: mock.Mock, execute_command: mock.Mock) -> None:
 
 @mock.patch("redis.StrictRedis.execute_command")
 @mock.patch("time.sleep")
-def test_fixed_backoff(time_sleep: mock.Mock, execute_command: mock.Mock) -> None:
-    client = FailoverRedis(_backoff_max=1.0, _backoff_min=1.0)
+def test_fixed_backoff(
+    time_sleep: mock.Mock,
+    execute_command: mock.Mock,
+    make_client: Callable[..., Any],
+) -> None:
+    client = make_client(_backoff_max=1.0, _backoff_min=1.0)
     assert client._retries == 10
     execute_command.side_effect = ConnectionError()
     with pytest.raises(ConnectionError):
@@ -46,8 +84,12 @@ def test_fixed_backoff(time_sleep: mock.Mock, execute_command: mock.Mock) -> Non
 
 @mock.patch("redis.StrictRedis.execute_command")
 @mock.patch("time.sleep")
-def test_max_backoff(time_sleep: mock.Mock, execute_command: mock.Mock) -> None:
-    client = FailoverRedis(_backoff_max=1.0, _backoff_min=0.5)
+def test_max_backoff(
+    time_sleep: mock.Mock,
+    execute_command: mock.Mock,
+    make_client: Callable[..., Any],
+) -> None:
+    client = make_client(_backoff_max=1.0, _backoff_min=0.5)
     assert client._retries == 10
     execute_command.side_effect = ConnectionError()
     with pytest.raises(ConnectionError):
