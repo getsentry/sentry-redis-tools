@@ -41,6 +41,10 @@ _DEFAULT_CLUSTER = "default"
 # Base arguments of the backing clients. Values from `client_args` will override these.
 _BASE_ARGS: Mapping[str, Any] = {"socket_timeout": 3.0}
 
+# Commands that are not flagged `write` but are not safe to send twice:
+# - PUBLISH: can deliver the message to subscribers again
+_NO_RETRY: frozenset[str] = frozenset(["PUBLISH"])
+
 _NOT_IMPLEMENTED = "{} is not supported yet: see INFRENG-1084"
 
 
@@ -166,7 +170,10 @@ class _UseCaseFailoverRedis(FailoverRedis):
     def _should_retry(self, error: Exception, args: Sequence[Any]) -> bool:
         if isinstance(error, ReadOnlyError):
             return True
-        entry = COMMANDS.get(command_name(args))
+        name = command_name(args)
+        if name in _NO_RETRY:
+            return False
+        entry = COMMANDS.get(name)
         if entry is None:
             return False
         return not (entry.write or entry.script or entry.blocking)

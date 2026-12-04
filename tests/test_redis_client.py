@@ -223,6 +223,7 @@ def test_single_connects_on_the_first_command() -> None:
         (("EVAL", "return 1", 0), 1),
         (("BLPOP", "k", 10), 1),
         (("XREAD", "BLOCK", 10000, "STREAMS", "s", "$"), 1),
+        (("PUBLISH", "channel", "message"), 1),
     ],
 )
 @pytest.mark.parametrize("error", [redis.TimeoutError, redis.ConnectionError])
