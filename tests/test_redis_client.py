@@ -271,6 +271,8 @@ def test_unsupported_command(builds: _BuildCounter) -> None:
             client.pubsub()
         with pytest.raises(UnsupportedCommandError):
             client.monitor()
+        with pytest.raises(UnsupportedCommandError):
+            client.client()
     assert builds.calls == 0
 
 

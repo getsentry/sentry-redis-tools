@@ -146,6 +146,9 @@ class RedisClient:
     def monitor(self, *args: Any, **kwargs: Any) -> NoReturn:
         raise UnsupportedCommandError("monitor is not supported")
 
+    def client(self, *args: Any, **kwargs: Any) -> NoReturn:
+        raise UnsupportedCommandError("client is not supported")
+
 
 class StrictRedisClient(RedisClient, StrictRedis):  # type: ignore
     """
