@@ -65,14 +65,10 @@ class _Backing:
         self.client: Any = None
 
     def get(self) -> Any:
-        client = self.client
-        if client is None:
-            with self._lock:
-                client = self.client
-                if client is None:
-                    client = self._factory()
-                    self.client = client
-        return client
+        with self._lock:
+            if self.client is None:
+                self.client = self._factory()
+            return self.client
 
 
 # Attributes that `RedisClient.__init__` sets. `__getattr__` never forwards
