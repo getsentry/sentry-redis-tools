@@ -3,17 +3,20 @@ import gc
 import os
 import socket
 from dataclasses import dataclass
-from typing import Any, Iterator, Union
+from typing import Any, Callable, Iterator, Optional, Sequence, Union
 from unittest import mock
 
 import pytest
 import redis
-from redis.exceptions import ResponseError
+from redis.exceptions import ResponseError, WatchError
+from redis.lock import Lock
 
 from sentry_redis_tools import (
     ConfigNotSetError,
     NoDefaultClusterError,
     RedisClient,
+    RedisClientPipeline,
+    RedisClientScript,
     RedisClusterClient,
     StrictRedisClient,
     UnknownUseCaseError,
@@ -25,7 +28,13 @@ from sentry_redis_tools import (
 from sentry_redis_tools import config as config_module
 from sentry_redis_tools import redis_client as redis_client_module
 from sentry_redis_tools.prefixed_client import PrefixedRedisClusterClient
+from sentry_redis_tools.redis_client import QueuedCommand
 from tests.conftest import initialize_redis_cluster
+
+try:
+    from redis.commands.core import Script
+except ImportError:
+    from redis.client import Script
 
 try:
     from redis.exceptions import RedisClusterException
@@ -42,6 +51,8 @@ CLUSTER: dict[str, Any] = {
     "kind": "cluster",
     "hosts": [{"host": "127.0.0.1", "port": CLUSTER_PORT}],
 }
+# The primaries of the test cluster (docker-compose.yml).
+CLUSTER_PORTS = [16379, 16380, 16381]
 
 # Keys in three different slots of the test cluster.
 CROSS_SLOT_KEYS = ["a", "b", "c"]
@@ -292,16 +303,23 @@ def test_unsupported_command(builds: _BuildCounter, cluster: dict[str, Any]) -> 
 
 
 @pytest.mark.parametrize("cluster", [SINGLE, CLUSTER], ids=["single", "cluster"])
-@pytest.mark.parametrize(
-    "method", ["pipeline", "transaction", "lock", "register_script"]
-)
-def test_helpers_wait_for_infreng_1084(
-    builds: _BuildCounter, cluster: dict[str, Any], method: str
-) -> None:
+def test_helpers_build_nothing(builds: _BuildCounter, cluster: dict[str, Any]) -> None:
     with override_config({"clusters": {"default": cluster}}):
         client = get_client("a")
-        with pytest.raises(NotImplementedError, match="INFRENG-1084"):
-            getattr(client, method)("x")
+        pipe = client.pipeline()
+        assert isinstance(pipe, RedisClientPipeline)
+        repr(pipe)
+        assert len(pipe) == 0
+        with pytest.raises(UnsupportedCommandError):
+            pipe.execute_command("FLUSHDB")
+        assert pipe.execute() == []
+        pipe.reset()
+        with client.pipeline() as other:
+            pass
+        assert isinstance(client.register_script("return 1"), RedisClientScript)
+        client.lock("lk", timeout=10)
+        del pipe, other
+        gc.collect()
     assert builds.calls == 0
 
 
@@ -319,6 +337,8 @@ class Case:
     client: Any
     decode: bool
     kind: str
+    # True when each command runs in a pipeline of a cluster client.
+    cluster_pipeline: bool = False
 
     def t(self, value: str) -> Union[str, bytes]:
         """
@@ -344,7 +364,73 @@ def case(request: pytest.FixtureRequest) -> Iterator[Case]:
         yield Case(get_client("test", decode_responses=decode), decode, kind)
 
 
-def test_strings(case: Case) -> None:
+class _OneCommandPipeline:
+    """
+    Runs each method call as the only command of a new pipeline, and returns
+    its reply. `options` are the arguments of `pipeline()`.
+    """
+
+    def __init__(self, client: RedisClient, options: dict[str, Any]) -> None:
+        self._client = client
+        self._options = options
+
+    def __getattr__(self, name: str) -> Callable[..., Any]:
+        def call(*args: Any, **kwargs: Any) -> Any:
+            pipe = self._client.pipeline(**self._options)
+            assert getattr(pipe, name)(*args, **kwargs) is pipe
+            assert len(pipe) == 1
+            [reply] = pipe.execute()
+            return reply
+
+        return call
+
+
+# Per-key commands run directly and in a pipeline. The cluster kind has no
+# transactions.
+_DATA_CASES = [
+    ("single", True, None),
+    ("single", False, None),
+    ("cluster", True, None),
+    ("cluster", False, None),
+    ("single", True, {"transaction": True}),
+    ("single", False, {"transaction": True}),
+    ("single", True, {"transaction": False}),
+    ("single", False, {"transaction": False}),
+    ("cluster", True, {}),
+    ("cluster", False, {}),
+    ("cluster", True, {"transaction": False}),
+    ("cluster", False, {"transaction": False}),
+]
+
+
+def _data_case_id(param: tuple[str, bool, Optional[dict[str, Any]]]) -> str:
+    kind, decode, options = param
+    name = f"{kind}-{'decode' if decode else 'bytes'}"
+    if options is None:
+        return name
+    return f"{name}-pipeline-{options.get('transaction', 'default')}"
+
+
+@pytest.fixture(params=_DATA_CASES, ids=[_data_case_id(p) for p in _DATA_CASES])
+def data_case(request: pytest.FixtureRequest) -> Iterator[Case]:
+    kind, decode, options = request.param
+    _flush(kind)
+    cluster = SINGLE if kind == "single" else CLUSTER
+    with override_config({"clusters": {"default": cluster}}):
+        client = get_client("test", decode_responses=decode)
+        if options is None:
+            yield Case(client, decode, kind)
+        else:
+            yield Case(
+                _OneCommandPipeline(client, options),
+                decode,
+                kind,
+                cluster_pipeline=kind == "cluster",
+            )
+
+
+def test_strings(data_case: Case) -> None:
+    case = data_case
     c = case.client
     assert c.get("s") is None
     assert c.set("s", "v")
@@ -357,7 +443,8 @@ def test_strings(case: Case) -> None:
     assert c.getset("n", "0") == case.t("6")
 
 
-def test_ttl(case: Case) -> None:
+def test_ttl(data_case: Case) -> None:
+    case = data_case
     c = case.client
     c.set("t", "v", ex=100)
     assert 0 < c.ttl("t") <= 100
@@ -372,7 +459,8 @@ def test_ttl(case: Case) -> None:
     assert c.ttl("missing") == -2
 
 
-def test_hashes(case: Case) -> None:
+def test_hashes(data_case: Case) -> None:
+    case = data_case
     c = case.client
     assert c.hset("h", mapping={"a": "1", "b": "2"}) == 2
     assert c.hget("h", "a") == case.t("1")
@@ -383,7 +471,8 @@ def test_hashes(case: Case) -> None:
     assert c.hlen("h") == 1
 
 
-def test_lists(case: Case) -> None:
+def test_lists(data_case: Case) -> None:
+    case = data_case
     c = case.client
     assert c.rpush("l", "a", "b") == 2
     assert c.lpush("l", "z") == 3
@@ -392,7 +481,8 @@ def test_lists(case: Case) -> None:
     assert c.llen("l") == 2
 
 
-def test_sets(case: Case) -> None:
+def test_sets(data_case: Case) -> None:
+    case = data_case
     c = case.client
     assert c.sadd("st", "a", "b") == 2
     assert c.smembers("st") == {case.t("a"), case.t("b")}
@@ -401,7 +491,8 @@ def test_sets(case: Case) -> None:
     assert c.scard("st") == 1
 
 
-def test_sorted_sets(case: Case) -> None:
+def test_sorted_sets(data_case: Case) -> None:
+    case = data_case
     c = case.client
     assert c.zadd("z", {"a": 1, "b": 2}) == 2
     assert c.zincrby("z", 5, "a") == 6.0
@@ -414,10 +505,12 @@ def test_sorted_sets(case: Case) -> None:
     assert c.zcard("z") == 1
 
 
-def test_hyperloglog(case: Case) -> None:
-    c = case.client
+def test_hyperloglog(data_case: Case) -> None:
+    c = data_case.client
     assert c.pfadd("hll", "a", "b", "c")
-    assert c.pfcount("hll") == 3
+    if not data_case.cluster_pipeline:
+        # Both cluster pipeline classes block `pfcount`.
+        assert c.pfcount("hll") == 3
 
 
 def test_mset_and_mget_same_slot(case: Case) -> None:
@@ -513,6 +606,313 @@ def test_scan_iter(case: Case) -> None:
         c.set(key, "v")
     assert sorted(c.scan_iter()) == [case.t(key) for key in CROSS_SLOT_KEYS]
     assert list(c.scan_iter(match="b*")) == [case.t("b")]
+
+
+# Pipelines.
+
+
+def _plain(kind: str) -> Any:
+    # A client of the same server that does not flush and has no checks.
+    if kind == "single":
+        return redis.StrictRedis(port=SINGLE_PORT)
+    return _plain_cluster()
+
+
+@pytest.fixture(params=["single", "cluster"])
+def kind_case(request: pytest.FixtureRequest) -> Iterator[tuple[str, RedisClient]]:
+    kind = request.param
+    _flush(kind)
+    cluster = SINGLE if kind == "single" else CLUSTER
+    with override_config({"clusters": {"default": cluster}}):
+        yield kind, get_client("test")
+
+
+def test_pipeline_replies_in_queue_order(kind_case: tuple[str, RedisClient]) -> None:
+    _, c = kind_case
+    pipe = c.pipeline(transaction=False)
+    pipe.set("a", "1").incr("n").rpush("l", "x", "y")
+    pipe.get("a")
+    pipe.lrange("l", 0, -1)
+    pipe.get("missing")
+    assert len(pipe) == 6
+    assert pipe.execute() == [True, 1, 2, "1", ["x", "y"], None]
+    assert len(pipe) == 0
+    assert pipe.execute() == []
+
+
+def test_pipeline_reply_errors_stay_in_place(
+    kind_case: tuple[str, RedisClient],
+) -> None:
+    _, c = kind_case
+    pipe = c.pipeline(transaction=False)
+    pipe.set("s", "v").lpush("s", "x").get("s")
+    replies = pipe.execute(raise_on_error=False)
+    assert replies[0] is True
+    assert isinstance(replies[1], ResponseError)
+    assert replies[2] == "v"
+
+
+@pytest.mark.parametrize(
+    "refused",
+    [
+        lambda p: p.execute_command("FLUSHDB"),
+        lambda p: p.execute_command("CONFIG GET", "maxmemory"),
+        lambda p: p.execute_command("NOSUCH"),
+        lambda p: p.client_id(),
+        lambda p: p.pubsub(),
+    ],
+    ids=["flushdb", "config-get", "unknown", "client-id", "pubsub"],
+)
+def test_pipeline_refuses_admin_commands_when_queued(
+    kind_case: tuple[str, RedisClient], refused: Callable[[Any], Any]
+) -> None:
+    kind, c = kind_case
+    pipe = c.pipeline(transaction=False)
+    pipe.set("a", "1")
+    with pytest.raises(UnsupportedCommandError):
+        refused(pipe)
+    assert len(pipe) == 1
+    assert pipe.execute() == [True]
+    # `FLUSHDB` did not run.
+    assert _plain(kind).get("a") == b"1"
+
+
+def test_single_pipeline_refuses_admin_methods() -> None:
+    _flush("single")
+    with override_config({"clusters": {"default": SINGLE}}):
+        pipe = get_client("test").pipeline()
+        pipe.set("a", "1")
+        with pytest.raises(UnsupportedCommandError):
+            pipe.flushdb()
+        with pytest.raises(UnsupportedCommandError):
+            pipe.config_get("maxmemory")
+        assert pipe.execute() == [True]
+    assert _plain("single").get("a") == b"1"
+
+
+def test_cluster_pipeline_keeps_the_backing_blocks() -> None:
+    _flush("cluster")
+    with override_config({"clusters": {"default": CLUSTER}}):
+        pipe = get_client("test").pipeline()
+        with pytest.raises(RedisClusterException):
+            pipe.pfcount("hll")
+        with pytest.raises(RedisClusterException):
+            pipe.mget(["a", "b"])
+        with pytest.raises(RedisClusterException):
+            pipe.delete("a", "b")
+        assert len(pipe) == 0
+
+
+@pytest.mark.parametrize(
+    "call",
+    [
+        lambda c: c.pipeline(transaction=True),
+        lambda c: c.pipeline(True),
+        lambda c: c.pipeline(shard_hint="a"),
+        lambda c: c.transaction(lambda pipe: None, "a"),
+        lambda c: c.pipeline().watch("a"),
+        lambda c: c.pipeline().multi(),
+        lambda c: c.pipeline().unwatch(),
+    ],
+    ids=[
+        "transaction",
+        "positional",
+        "shard-hint",
+        "helper",
+        "watch",
+        "multi",
+        "unwatch",
+    ],
+)
+def test_cluster_refuses_transactions(
+    builds: _BuildCounter, call: Callable[[Any], Any]
+) -> None:
+    with override_config({"clusters": {"default": CLUSTER}}):
+        with pytest.raises(UnsupportedCommandError):
+            call(get_client("test"))
+    assert builds.calls == 0
+
+
+@pytest.fixture
+def single() -> Iterator[RedisClient]:
+    _flush("single")
+    with override_config({"clusters": {"default": SINGLE}}):
+        yield get_client("test")
+
+
+def test_watch_raises_when_the_key_changes(single: RedisClient) -> None:
+    pipe = single.pipeline()
+    pipe.watch("k")
+    _plain("single").set("k", "other")
+    pipe.multi()
+    pipe.set("k", "mine")
+    with pytest.raises(WatchError):
+        pipe.execute()
+    assert _plain("single").get("k") == b"other"
+
+
+def test_watch_then_multi_queues_until_execute(single: RedisClient) -> None:
+    single.set("k", "1")
+    with single.pipeline() as pipe:
+        pipe.watch("k")
+        # After `watch` and before `multi`, commands run at once.
+        assert pipe.get("k") == "1"
+        pipe.multi()
+        assert pipe.set("k", "2") is pipe
+        assert _plain("single").get("k") == b"1"
+        assert pipe.execute() == [True]
+    assert _plain("single").get("k") == b"2"
+
+
+def test_transaction_helper_retries(single: RedisClient) -> None:
+    single.set("k", "0")
+    calls: list[int] = []
+
+    def incr(pipe: Any) -> int:
+        value = int(pipe.get("k"))
+        if not calls:
+            _plain("single").set("k", "10")
+        calls.append(value)
+        pipe.multi()
+        pipe.set("k", value + 1)
+        return value + 1
+
+    assert single.transaction(incr, "k", value_from_callable=True) == 11
+    assert calls == [0, 10]
+    assert single.get("k") == "11"
+
+
+def test_pipeline_hook_sees_the_queue() -> None:
+    class Recording(PrefixedRedisClusterClient):
+        def _send_pipeline(
+            self,
+            commands: Sequence[QueuedCommand],
+            transaction: bool,
+            send: Callable[[], list[Any]],
+        ) -> list[Any]:
+            replies = send()
+            seen.append((list(commands), transaction, replies))
+            return replies
+
+    seen: list[tuple[list[QueuedCommand], bool, list[Any]]] = []
+    _flush("cluster")
+    with override_config({"clusters": {"default": CLUSTER}}):
+        backing = get_client("test")._backing
+    client = Recording("test", "default", backing, key_prefix=PREFIX)
+    pipe = client.pipeline()
+    pipe.execute_command("SET", "a", "v")
+    pipe.rpush("{q}1", "x").blpop(["{q}1"], timeout=1)
+    assert pipe.execute() == [True, 1, ("{q}1", "x")]
+    [(commands, transaction, replies)] = seen
+    assert [command.info.name for command in commands] == ["SET", "RPUSH", "BLPOP"]
+    assert [command.args for command in commands] == [
+        ("SET", "a", "v"),
+        ("RPUSH", "{q}1", "x"),
+        ("BLPOP", "{q}1", 1),
+    ]
+    assert [command.sent_args for command in commands] == [
+        ("SET", f"{PREFIX}a", "v"),
+        ("RPUSH", f"{PREFIX}{{q}}1", "x"),
+        ("BLPOP", f"{PREFIX}{{q}}1", 1),
+    ]
+    assert transaction is False
+    # The hook gets the replies before the prefix is removed.
+    assert replies[2] == (f"{PREFIX}{{q}}1", "x")
+
+
+# Scripts.
+
+COUNTER_SCRIPT = "return redis.call('incrby', KEYS[1], ARGV[1])"
+
+
+def _flush_scripts(kind: str) -> None:
+    # The command table refuses `SCRIPT FLUSH`, so a plain client sends it.
+    ports = [SINGLE_PORT] if kind == "single" else CLUSTER_PORTS
+    for port in ports:
+        redis.StrictRedis(port=port).script_flush()
+
+
+def _script_exists(kind: str, key: str, sha: str) -> bool:
+    # On a cluster, the script is cached on the primary of the key's slot.
+    port = SINGLE_PORT
+    if kind == "cluster":
+        node = redis.StrictRedis(port=CLUSTER_PORT)
+        slot = node.execute_command("CLUSTER KEYSLOT", key)
+        slots = node.execute_command("CLUSTER SLOTS")
+        [port] = [int(e[2][1]) for e in slots if e[0] <= slot <= e[1]]
+    [exists] = redis.StrictRedis(port=port).script_exists(sha)
+    return bool(exists)
+
+
+def test_registered_script_runs_after_script_flush(
+    kind_case: tuple[str, RedisClient],
+) -> None:
+    kind, c = kind_case
+    script = c.register_script(COUNTER_SCRIPT)
+    assert script(keys=["k"], args=[1]) == 1
+    _flush_scripts(kind)
+    assert not _script_exists(kind, "k", script.sha)
+    # `EVALSHA` fails with `NOSCRIPT`, and `EVAL` runs and caches it.
+    assert script(keys=["k"], args=[2]) == 3
+    assert _script_exists(kind, "k", script.sha)
+    assert script(keys=["k"], args=[3]) == 6
+
+
+def test_registered_script_in_a_pipeline(kind_case: tuple[str, RedisClient]) -> None:
+    kind, c = kind_case
+    script = c.register_script(COUNTER_SCRIPT)
+    _flush_scripts(kind)
+    pipe = c.pipeline(transaction=False)
+    assert script(keys=["k"], args=[1], client=pipe) is pipe
+    pipe.get("k")
+    assert script(keys=["k"], args=[2], client=pipe) is pipe
+    assert pipe.execute() == [1, "1", 3]
+
+
+def test_registered_script_needs_a_use_case_client(single: RedisClient) -> None:
+    script = single.register_script(COUNTER_SCRIPT)
+    with pytest.raises(TypeError):
+        script(keys=["k"], args=[1], client=_plain("single"))
+
+
+def test_redis_py_script_on_single(single: RedisClient) -> None:
+    # sentry's `load_redis_script` makes scripts this way.
+    script = Script(None, COUNTER_SCRIPT.encode())
+    assert script(keys=["k"], args=[1], client=single) == 1
+    _flush_scripts("single")
+    assert script(keys=["k"], args=[2], client=single) == 3
+    _flush_scripts("single")
+    pipe = single.pipeline(transaction=False)
+    script(keys=["k"], args=[3], client=pipe)
+    script(keys=["k"], args=[4], client=pipe)
+    assert pipe.execute() == [6, 10]
+
+
+# Locks.
+
+
+def test_lock(kind_case: tuple[str, RedisClient]) -> None:
+    _, c = kind_case
+    lock = c.lock("lk", timeout=10)
+    assert lock.acquire(blocking=False)
+    assert lock.locked()
+    other = c.lock("lk", timeout=10)
+    assert not other.acquire(blocking=False)
+    lock.release()
+    assert other.acquire(blocking=False)
+    other.release()
+    assert not c.exists("lk")
+
+
+def test_lock_does_not_change_the_redis_py_lock_class(single: RedisClient) -> None:
+    lock = single.lock("lk", timeout=10)
+    assert lock.acquire(blocking=False)
+    lock.release()
+    assert isinstance(type(lock).lua_release, RedisClientScript)
+    assert not isinstance(Lock.lua_release, RedisClientScript)
+    plain = _plain("single").lock("plain", timeout=10)
+    assert plain.acquire(blocking=False)
+    plain.release()
 
 
 # Key prefix.
@@ -619,3 +1019,40 @@ def test_key_prefix_refuses_commands_that_see_every_worker(prefixed: Case) -> No
         prefixed.client.randomkey()
     with pytest.raises(UnsupportedCommandError):
         prefixed.client.dbsize()
+
+
+def test_key_prefix_in_pipelines(prefixed: Case) -> None:
+    c, t = prefixed.client, prefixed.t
+    pipe = c.pipeline()
+    pipe.set("a", "1").rpush("{q}1", "x")
+    pipe.blpop(["{q}1", "{q}2"], timeout=1)
+    pipe.get("a")
+    assert pipe.execute() == [True, 1, (t("{q}1"), t("x")), t("1")]
+    plain = _plain_cluster()
+    assert plain.get(f"{PREFIX}a") == b"1"
+    assert plain.get("a") is None
+
+
+def test_key_prefix_on_script_keys_and_replies(prefixed: Case) -> None:
+    c, t = prefixed.client, prefixed.t
+    script = c.register_script(
+        "redis.call('set', KEYS[1], ARGV[1]); return {KEYS[1], ARGV[1], 7}"
+    )
+    assert script(keys=["s1"], args=["v"]) == [t("s1"), t("v"), 7]
+    pipe = c.pipeline()
+    script(keys=["s2"], args=["w"], client=pipe)
+    assert pipe.execute() == [[t("s2"), t("w"), 7]]
+    plain = _plain_cluster()
+    assert plain.get(f"{PREFIX}s1") == b"v"
+    assert plain.get(f"{PREFIX}s2") == b"w"
+    assert plain.get("s1") is None
+
+
+def test_key_prefix_on_the_lock_key(prefixed: Case) -> None:
+    lock = prefixed.client.lock("lk", timeout=10)
+    assert lock.acquire(blocking=False)
+    plain = _plain_cluster()
+    assert plain.get(f"{PREFIX}lk") is not None
+    assert plain.get("lk") is None
+    lock.release()
+    assert plain.get(f"{PREFIX}lk") is None
