@@ -13,14 +13,23 @@ from sentry_redis_tools.errors import (
     UnsupportedCommandError,
 )
 
+from sentry_redis_tools.redis_client import (
+    RedisClient,
+    StrictRedisClient,
+    get_client,
+)
+
 __all__ = [
     "ConfigNotSetError",
     "InvalidConfigError",
     "MissingTTLError",
     "NoDefaultClusterError",
+    "RedisClient",
     "SentryRedisToolsError",
+    "StrictRedisClient",
     "UnknownUseCaseError",
     "UnsupportedCommandError",
+    "get_client",
     "load_config_file",
     "override_config",
     "set_config",
