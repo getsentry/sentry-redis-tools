@@ -215,24 +215,13 @@ def test_single_connects_on_the_first_command() -> None:
 # Retries.
 
 
+@pytest.mark.parametrize("args", [("GET", "k"), ("INCR", "k"), ("EVAL", "return 1", 0)])
 @pytest.mark.parametrize(
-    "args, sends",
-    [
-        (("GET", "k"), 4),
-        (("INCR", "k"), 1),
-        (("EVAL", "return 1", 0), 1),
-        (("BLPOP", "k", 10), 1),
-        (("XREAD", "BLOCK", 10000, "STREAMS", "s", "$"), 1),
-        (("PUBLISH", "channel", "message"), 1),
-    ],
+    "error", [redis.TimeoutError, redis.ConnectionError, redis.ReadOnlyError]
 )
-@pytest.mark.parametrize("error", [redis.TimeoutError, redis.ConnectionError])
 @mock.patch("time.sleep")
-def test_connection_errors_resend_only_safe_commands(
-    time_sleep: mock.Mock,
-    error: type[Exception],
-    args: tuple[Any, ...],
-    sends: int,
+def test_errors_resend_any_command(
+    time_sleep: mock.Mock, error: type[Exception], args: tuple[Any, ...]
 ) -> None:
     cluster = {**SINGLE, "client_args": {"_retries": 3}}
     with override_config({"clusters": {"default": cluster}}):
@@ -242,37 +231,7 @@ def test_connection_errors_resend_only_safe_commands(
         ) as execute_command:
             with pytest.raises(error):
                 client.execute_command(*args)
-    assert execute_command.call_count == sends
-
-
-@mock.patch("time.sleep")
-def test_write_resent_after_read_only_error(time_sleep: mock.Mock) -> None:
-    cluster = {**SINGLE, "client_args": {"_retries": 3}}
-    with override_config({"clusters": {"default": cluster}}):
-        client = get_client("a")
-        with mock.patch(
-            "redis.StrictRedis.execute_command",
-            side_effect=[redis.ReadOnlyError(), 1],
-        ) as execute_command:
-            assert client.incr("k") == 1
-    assert execute_command.call_count == 2
-
-
-@pytest.mark.parametrize("args", [("GET", "k"), ("INCR", "k"), ("EVAL", "return 1", 0)])
-@pytest.mark.parametrize("error", [redis.TimeoutError, redis.ConnectionError])
-@mock.patch("time.sleep")
-def test_any_command_resent_when_connect_fails(
-    time_sleep: mock.Mock, error: type[Exception], args: tuple[Any, ...]
-) -> None:
-    cluster = {**SINGLE, "client_args": {"_retries": 3}}
-    with override_config({"clusters": {"default": cluster}}):
-        client = get_client("a")
-        with mock.patch(
-            "redis.connection.Connection.connect", side_effect=error()
-        ) as connect:
-            with pytest.raises(error):
-                client.execute_command(*args)
-    assert connect.call_count == 4
+    assert execute_command.call_count == 4
 
 
 # Refused commands and helpers.

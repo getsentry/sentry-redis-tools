@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import random
 import time
-from typing import Any, Callable, Optional, Sequence
+from typing import Any, Callable, Optional
 
 from sentry_redis_tools.clients import StrictRedis
 from redis.exceptions import (
@@ -20,7 +20,6 @@ def _sentry_wrap_with_retry(
         if slf is None:
             slf = args[0]
         assert slf is not None
-        command_args = args if client_self is not None else args[1:]
 
         retries = 0
         while True:
@@ -38,8 +37,8 @@ def _sentry_wrap_with_retry(
                 # socket_connect_timeout, during the reconnect it throws
                 # redis.exceptions.TimeoutError instead of ConnectionError
                 TimeoutError,
-            ) as e:
-                if retries >= slf._retries or not slf._should_retry(e, command_args):
+            ):
+                if retries >= slf._retries:
                     raise
                 time.sleep(
                     min(
@@ -130,12 +129,6 @@ class FailoverRedis(StrictRedis):  # type: ignore
         super().__init__(*args, **kwargs)
 
     execute_command = _sentry_wrap_with_retry(lambda: StrictRedis.execute_command)
-
-    def _should_retry(self, error: Exception, args: Sequence[Any]) -> bool:
-        """
-        Whether to send the command again after an error
-        """
-        return True
 
     def pipeline(self, *args: Any, **kwargs: Any) -> Any:
         """

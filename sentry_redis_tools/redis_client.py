@@ -14,13 +14,11 @@ Each command through this client basically does the same thing:
 from __future__ import annotations
 
 import threading
-from typing import Any, Callable, Mapping, NoReturn, Optional, Sequence
-
-from redis.exceptions import ConnectionError, ReadOnlyError, TimeoutError
+from typing import Any, Callable, Mapping, NoReturn, Optional
 
 from sentry_redis_tools import config as _config
 from sentry_redis_tools.clients import StrictRedis
-from sentry_redis_tools.commands import COMMANDS, command_name, lookup_command
+from sentry_redis_tools.commands import lookup_command
 from sentry_redis_tools.config import RedisClusterConfig, SingleClusterConfig
 from sentry_redis_tools.errors import (
     ConfigNotSetError,
@@ -41,14 +39,7 @@ _DEFAULT_CLUSTER = "default"
 # Base arguments of the backing clients. Values from `client_args` will override these.
 _BASE_ARGS: Mapping[str, Any] = {"socket_timeout": 3.0}
 
-# Commands that are not flagged `write` but are not safe to send twice:
-# - PUBLISH: can deliver the message to subscribers again
-_NO_RETRY: frozenset[str] = frozenset(["PUBLISH"])
-
 _NOT_IMPLEMENTED = "{} is not supported yet: see INFRENG-1084"
-
-# for errors raised before the command was sent
-_NOT_SENT = "_sentry_redis_tools_not_sent"
 
 
 class _Backing:
@@ -159,47 +150,12 @@ class StrictRedisClient(RedisClient, StrictRedis):  # type: ignore
     """
 
 
-class _UseCaseFailoverRedis(FailoverRedis):
-    """
-    There are some circumstances where it's not safe to retry, e.g.
-    when retrying a write that would double-increment. This identifies
-    those specific commands and prevents retries for them.
-
-    A command is always safe to retry when it was not sent.
-    """
-
-    def __init__(self, *args: Any, **kwargs: Any) -> None:
-        super().__init__(*args, **kwargs)
-        pool = self.connection_pool
-        get_connection = pool.get_connection
-
-        def get_connection_or_mark(*args: Any, **kwargs: Any) -> Any:
-            try:
-                return get_connection(*args, **kwargs)
-            except (ConnectionError, TimeoutError) as e:
-                setattr(e, _NOT_SENT, True)
-                raise
-
-        pool.get_connection = get_connection_or_mark
-
-    def _should_retry(self, error: Exception, args: Sequence[Any]) -> bool:
-        if isinstance(error, ReadOnlyError) or getattr(error, _NOT_SENT, False):
-            return True
-        name = command_name(args)
-        if name in _NO_RETRY:
-            return False
-        entry = COMMANDS.get(name)
-        if entry is None:
-            return False
-        return not (entry.write or entry.script or entry.blocking)
-
-
 def _build_backing(cluster: SingleClusterConfig, decode_responses: bool) -> Any:
     """
     Build the backing client of a cluster. Base arguments are merged under
     `client_args`.
     """
-    return _UseCaseFailoverRedis(
+    return FailoverRedis(
         **{
             **_BASE_ARGS,
             **cluster.client_args,
