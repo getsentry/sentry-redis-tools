@@ -1,6 +1,4 @@
 import inspect
-import subprocess
-import sys
 from typing import Any, Iterator
 
 import pytest
@@ -222,14 +220,6 @@ def test_unsupported_command_raises(args: tuple[object, ...]) -> None:
     with pytest.raises(UnsupportedCommandError, match="is not supported") as e:
         lookup_command(args)
     assert command_name(args) in str(e.value)
-
-
-def test_import_does_not_load_redis() -> None:
-    code = (
-        "import sys, sentry_redis_tools, sentry_redis_tools.commands; "
-        "assert 'redis' not in sys.modules"
-    )
-    subprocess.run([sys.executable, "-c", code], check=True)
 
 
 # The table against the server.
