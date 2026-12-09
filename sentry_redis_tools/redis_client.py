@@ -14,7 +14,7 @@ Each command through this client basically does the same thing:
 from __future__ import annotations
 
 import threading
-from typing import Any, Callable, Iterator, Mapping, NoReturn, Optional, Sequence
+from typing import Any, Callable, Mapping, NoReturn, Optional, Sequence
 
 from redis.client import list_or_args
 
@@ -255,21 +255,6 @@ class RedisClusterClient(RedisClient, RedisCluster):  # type: ignore
             self.execute_command("MSET", *[part for i in indexes for part in items[i]])
             for indexes in self._group_by_slot([key for key, _ in items])
         ]
-
-    def scan_iter(
-        self,
-        match: Any = None,
-        count: Optional[int] = None,
-        _type: Optional[str] = None,
-        **kwargs: Any,
-    ) -> Iterator[Any]:
-        """
-        Iterate over the keys of every primary with `SCAN`.
-        """
-        lookup_command(("SCAN", 0))
-        yield from self._backing.get().scan_iter(
-            match=match, count=count, _type=_type, **kwargs
-        )
 
 
 def _build_backing(cluster: ClusterConfig, decode_responses: bool) -> Any:
