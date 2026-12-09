@@ -456,25 +456,11 @@ def test_rename_missing_key(case: Case) -> None:
         case.client.rename("{u}a", "{u}b")
 
 
-# Each call has keys in different slots.
+# Each call has keys in different slots. The other multi-key methods are the
+# cluster library's own, so their cross-slot behavior is the library's.
 CROSS_SLOT_CALLS: dict[str, Any] = {
     "execute_command": lambda c: c.execute_command("MGET", "a", "b"),
-    "mget": lambda c: c.mget(["a", "b"]),
-    "mset": lambda c: c.mset({"a": "1", "b": "2"}),
-    "msetnx": lambda c: c.msetnx({"a": "1", "b": "2"}),
-    "rename": lambda c: c.rename("a", "b"),
-    "renamenx": lambda c: c.renamenx("a", "b"),
-    "rpoplpush": lambda c: c.rpoplpush("a", "b"),
-    "brpoplpush": lambda c: c.brpoplpush("a", "b", 1),
-    "smove": lambda c: c.smove("a", "b", "x"),
-    "sdiff": lambda c: c.sdiff(["a", "b"]),
-    "sdiffstore": lambda c: c.sdiffstore("a", ["b"]),
-    "sinter": lambda c: c.sinter(["a", "b"]),
-    "sinterstore": lambda c: c.sinterstore("a", ["b"]),
-    "sunion": lambda c: c.sunion(["a", "b"]),
-    "sunionstore": lambda c: c.sunionstore("a", ["b"]),
     "pfcount": lambda c: c.pfcount("a", "b"),
-    "pfmerge": lambda c: c.pfmerge("a", "b"),
 }
 
 
@@ -488,6 +474,17 @@ def test_cross_slot_keys_raise_on_cluster(call: Any) -> None:
             call(client)
         assert client.get("a") == "1"
         assert client.exists("b") == 0
+
+
+@pytest.mark.skipif(
+    not redis_client_module._REDIS_PY_CLUSTER, reason="redis-py-cluster 2.x only"
+)
+def test_redis_py_cluster_keeps_its_cross_slot_methods() -> None:
+    initialize_redis_cluster()
+    with override_config({"clusters": {"default": CLUSTER}}):
+        c = get_client("test")
+        assert c.mset({"a": "1", "b": "2"})
+        assert c.mget(["a", "b"]) == ["1", "2"]
 
 
 def test_nonatomic_cross_slot_on_cluster() -> None:

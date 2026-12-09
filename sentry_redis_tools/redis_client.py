@@ -184,27 +184,20 @@ class RedisClusterClient(RedisClient, RedisCluster):  # type: ignore
     The use case client for a `cluster` cluster. The command methods are the
     ones of the cluster class (redis-py-cluster 2.x on redis-py 3.x,
     `redis.RedisCluster` on 4.x). The backing client is a
-    `RetryingRedisCluster`. Behaves as redis-py 4.x:
+    `RetryingRedisCluster`.
 
     Every command goes through `execute_command`.
+
+    Multi-key methods behave as the cluster class of the installed redis-py:
+    - redis-py 4.x: keys in different slots raise `RedisClusterException`
+    - redis-py 3.x: redis-py-cluster 2.x runs most of them as single-key
+      commands, so keys in different slots work, without atomicity. This keeps
+      the behavior of existing callers on redis-py 3.x.
     """
 
-    mget = StrictRedis.mget
-    mset = StrictRedis.mset
-    msetnx = StrictRedis.msetnx
-    rename = StrictRedis.rename
-    renamenx = StrictRedis.renamenx
-    rpoplpush = StrictRedis.rpoplpush
-    brpoplpush = StrictRedis.brpoplpush
-    smove = StrictRedis.smove
-    sdiff = StrictRedis.sdiff
-    sdiffstore = StrictRedis.sdiffstore
-    sinter = StrictRedis.sinter
-    sinterstore = StrictRedis.sinterstore
-    sunion = StrictRedis.sunion
-    sunionstore = StrictRedis.sunionstore
+    # redis-py-cluster's `pfcount` calls `super(self.__class__, self)`, which
+    # loops forever in a subclass. On 4.x this is the same method.
     pfcount = StrictRedis.pfcount
-    pfmerge = StrictRedis.pfmerge
 
     def execute_command(self, *args: Any, **kwargs: Any) -> Any:
         """
