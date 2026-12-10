@@ -72,7 +72,9 @@ _REDIS_PY_CLUSTER: bool = RedisCluster.__module__.startswith("rediscluster")
 
 # Commands that see the keys of every worker. They are refused when a
 # `key_prefix` is set. `scan_iter` works.
-_UNSUPPORTED_WITH_KEY_PREFIX: frozenset[str] = frozenset(["RANDOMKEY", "SCAN"])
+_UNSUPPORTED_WITH_KEY_PREFIX: frozenset[str] = frozenset(
+    ["DBSIZE", "RANDOMKEY", "SCAN"]
+)
 
 # Commands whose reply holds key names, by where the names are.
 _REPLY_KEY_LIST: frozenset[str] = frozenset(["KEYS"])

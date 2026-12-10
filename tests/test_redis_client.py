@@ -596,8 +596,10 @@ def test_key_prefix_script_reply(prefixed: Case) -> None:
     assert c.eval(script, 2, "{s}a", "{s}b", "v") == [t("{s}a"), [t("{s}b"), t("v")]]
 
 
-def test_key_prefix_refuses_scan_and_randomkey(prefixed: Case) -> None:
+def test_key_prefix_refuses_commands_that_see_every_worker(prefixed: Case) -> None:
     with pytest.raises(UnsupportedCommandError):
         prefixed.client.scan(0)
     with pytest.raises(UnsupportedCommandError):
         prefixed.client.randomkey()
+    with pytest.raises(UnsupportedCommandError):
+        prefixed.client.dbsize()
