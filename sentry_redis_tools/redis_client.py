@@ -235,7 +235,18 @@ class RedisClient:
                 return [
                     type(item)([self._strip_key(item[0]), *item[1:]]) for item in reply
                 ]
+        if entry.script:
+            return self._strip_script_reply(reply)
         return reply
+
+    def _strip_script_reply(self, reply: Any) -> Any:
+        """
+        A script can return key names anywhere in its reply, so remove the
+        prefix from each string that starts with it
+        """
+        if isinstance(reply, (list, tuple)):
+            return type(reply)(self._strip_script_reply(item) for item in reply)
+        return self._strip_key(reply)
 
     # Helpers that send commands outside of `execute_command` in redis-py
 

@@ -590,6 +590,12 @@ def test_key_prefix_list_pop_reply(prefixed: Case) -> None:
     assert c.blpop(["{q}1", "{q}2"], timeout=1) == (t("{q}1"), t("x"))
 
 
+def test_key_prefix_script_reply(prefixed: Case) -> None:
+    c, t = prefixed.client, prefixed.t
+    script = "return {KEYS[1], {KEYS[2], ARGV[1]}}"
+    assert c.eval(script, 2, "{s}a", "{s}b", "v") == [t("{s}a"), [t("{s}b"), t("v")]]
+
+
 def test_key_prefix_refuses_scan_and_randomkey(prefixed: Case) -> None:
     with pytest.raises(UnsupportedCommandError):
         prefixed.client.scan(0)
