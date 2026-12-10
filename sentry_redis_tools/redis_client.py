@@ -8,22 +8,19 @@ Use-case based Redis client.
 
 Each command through this client basically does the same thing:
 1. Look up the command in the command table
-2. Add `key_prefix` to the key arguments (cluster kind, tests only)
-3. Send the command to the backing client
-4. Remove `key_prefix` from replies that hold key names
+2. Send the command to the backing client
 """
 
 from __future__ import annotations
 
 import threading
-from typing import Any, Callable, Iterator, Mapping, NoReturn, Optional, Sequence
+from typing import Any, Callable, Mapping, NoReturn, Optional, Sequence
 
 from redis.client import list_or_args
 
 from sentry_redis_tools import config as _config
 from sentry_redis_tools.clients import RedisCluster, StrictRedis
 from sentry_redis_tools.commands import (
-    CommandInfo,
     key_positions,
     lookup_command,
     normalize_args,
@@ -70,28 +67,6 @@ _REDIS_PY_CLUSTER_BASE_ARGS: Mapping[str, Any] = {
 # when it is `redis.RedisCluster` (redis-py 4.x).
 _REDIS_PY_CLUSTER: bool = RedisCluster.__module__.startswith("rediscluster")
 
-# Commands that see the keys of every worker. They are refused when a
-# `key_prefix` is set. `scan_iter` works.
-_UNSUPPORTED_WITH_KEY_PREFIX: frozenset[str] = frozenset(
-    ["DBSIZE", "RANDOMKEY", "SCAN"]
-)
-
-# Commands whose reply holds key names, by where the names are.
-_REPLY_KEY_LIST: frozenset[str] = frozenset(["KEYS"])
-_REPLY_KEY_FIRST: frozenset[str] = frozenset(
-    [
-        "BLMPOP",
-        "BLPOP",
-        "BRPOP",
-        "BZMPOP",
-        "BZPOPMAX",
-        "BZPOPMIN",
-        "LMPOP",
-        "ZMPOP",
-    ]
-)
-_REPLY_STREAM_NAMES: frozenset[str] = frozenset(["XREAD", "XREADGROUP"])
-
 _NOT_IMPLEMENTED = "{} is not supported yet: see INFRENG-1084"
 
 
@@ -117,9 +92,7 @@ class _Backing:
 
 # Attributes that `RedisClient.__init__` sets. `__getattr__` never forwards
 # them, so a client that was not initialized does not build a backing client.
-_OWN_ATTRIBUTES: frozenset[str] = frozenset(
-    ["use_case", "cluster_name", "key_prefix", "_backing"]
-)
+_OWN_ATTRIBUTES: frozenset[str] = frozenset(["use_case", "cluster_name", "_backing"])
 
 
 class RedisClient:
@@ -129,21 +102,17 @@ class RedisClient:
 
     use_case: str
     cluster_name: str
-    key_prefix: Optional[str]
 
     def __init__(
         self,
         use_case: str,
         cluster_name: str,
         backing: _Backing,
-        *,
-        key_prefix: Optional[str] = None,
     ) -> None:
         # redis-py `__init__` not called on purpose: it makes a connection
         # pool, and the 4.x `RedisCluster` connects
         self.use_case = use_case
         self.cluster_name = cluster_name
-        self.key_prefix = key_prefix
         self._backing = backing
 
     def __getattr__(self, name: str) -> Any:
@@ -175,80 +144,10 @@ class RedisClient:
 
     def execute_command(self, *args: Any, **kwargs: Any) -> Any:
         """
-        Check the command, add the key prefix, send the command to the
-        backing client, and remove the key prefix from the reply.
+        Check the command and send it to the backing client.
         """
-        entry, args = self._prepare(args)
-        reply = self._backing.get().execute_command(*args, **kwargs)
-        return self._strip_reply(entry, reply)
-
-    def _prepare(self, args: Sequence[Any]) -> tuple[CommandInfo, tuple[Any, ...]]:
-        """
-        Check the command and add the key prefix to its keys.
-        """
-        entry = lookup_command(args)
-        if self.key_prefix is None:
-            return entry, tuple(args)
-        if entry.name in _UNSUPPORTED_WITH_KEY_PREFIX:
-            raise UnsupportedCommandError(
-                f"redis command {entry.name!r} is not supported with a key_prefix"
-            )
-        new_args = list(args)
-        # Positions index into the normalized arguments, where a command name
-        # given as one string ("XGROUP CREATE") is two words.
-        offset = len(normalize_args(args)) - len(args)
-        for position in key_positions(entry, args):
-            new_args[position - offset] = self._prefix_key(new_args[position - offset])
-        if entry.name == "KEYS" and len(new_args) > 1:
-            new_args[1] = self._prefix_key(new_args[1])
-        return entry, tuple(new_args)
-
-    def _prefix_key(self, key: Any) -> Any:
-        prefix = self.key_prefix
-        if prefix is None:
-            return key
-        if isinstance(key, (bytes, memoryview)):
-            return prefix.encode("utf-8") + bytes(key)
-        return f"{prefix}{key}"
-
-    def _strip_key(self, key: Any) -> Any:
-        prefix = self.key_prefix
-        if prefix is None:
-            return key
-        if isinstance(key, bytes):
-            encoded = prefix.encode("utf-8")
-            return key[len(encoded) :] if key.startswith(encoded) else key
-        if isinstance(key, str) and key.startswith(prefix):
-            return key[len(prefix) :]
-        return key
-
-    def _strip_reply(self, entry: CommandInfo, reply: Any) -> Any:
-        if self.key_prefix is None or reply is None:
-            return reply
-        name = entry.name
-        if name in _REPLY_KEY_LIST and isinstance(reply, (list, tuple, set)):
-            return type(reply)(self._strip_key(key) for key in reply)
-        if name in _REPLY_KEY_FIRST and isinstance(reply, (list, tuple)) and reply:
-            return type(reply)([self._strip_key(reply[0]), *reply[1:]])
-        if name in _REPLY_STREAM_NAMES:
-            if isinstance(reply, dict):
-                return {self._strip_key(k): v for k, v in reply.items()}
-            if isinstance(reply, list):
-                return [
-                    type(item)([self._strip_key(item[0]), *item[1:]]) for item in reply
-                ]
-        if entry.script:
-            return self._strip_script_reply(reply)
-        return reply
-
-    def _strip_script_reply(self, reply: Any) -> Any:
-        """
-        A script can return key names anywhere in its reply, so remove the
-        prefix from each string that starts with it
-        """
-        if isinstance(reply, (list, tuple)):
-            return type(reply)(self._strip_script_reply(item) for item in reply)
-        return self._strip_key(reply)
+        lookup_command(args)
+        return self._backing.get().execute_command(*args, **kwargs)
 
     # Helpers that send commands outside of `execute_command` in redis-py
 
@@ -296,11 +195,9 @@ class RedisClusterClient(RedisClient, RedisCluster):  # type: ignore
 
     def execute_command(self, *args: Any, **kwargs: Any) -> Any:
         """
-        Check the command, add the key prefix, send the command to the
-        backing client, and remove the key prefix from the reply. The slot
-        check uses the prefixed keys, which are the keys on the server.
+        Check the command and send it to the backing client
         """
-        entry, args = self._prepare(args)
+        entry = lookup_command(args)
         positions = key_positions(entry, args)
         if len(positions) > 1:
             words = normalize_args(args)
@@ -308,8 +205,7 @@ class RedisClusterClient(RedisClient, RedisCluster):  # type: ignore
                 raise RedisClusterException(
                     f"{entry.name} - all keys must map to the same key slot"
                 )
-        reply = self._backing.get().execute_command(*args, **kwargs)
-        return self._strip_reply(entry, reply)
+        return self._backing.get().execute_command(*args, **kwargs)
 
     def _slot(self, key: Any) -> int:
         backing = self._backing.get()
@@ -319,11 +215,11 @@ class RedisClusterClient(RedisClient, RedisCluster):  # type: ignore
 
     def _group_by_slot(self, keys: Sequence[Any]) -> list[list[int]]:
         """
-        The indexes of `keys`, grouped by the slot of the prefixed key.
+        The indexes of `keys`, grouped by slot.
         """
         groups: dict[int, list[int]] = {}
         for index, key in enumerate(keys):
-            groups.setdefault(self._slot(self._prefix_key(key)), []).append(index)
+            groups.setdefault(self._slot(key), []).append(index)
         return list(groups.values())
 
     def _sum_by_slot(self, command: str, keys: Sequence[Any]) -> int:
@@ -359,28 +255,6 @@ class RedisClusterClient(RedisClient, RedisCluster):  # type: ignore
             self.execute_command("MSET", *[part for i in indexes for part in items[i]])
             for indexes in self._group_by_slot([key for key, _ in items])
         ]
-
-    def scan_iter(
-        self,
-        match: Any = None,
-        count: Optional[int] = None,
-        _type: Optional[str] = None,
-        **kwargs: Any,
-    ) -> Iterator[Any]:
-        """
-        With a `key_prefix`, iterate over the keys with the prefix, returned
-        without it. `SCAN` is refused with a prefix, so this goes to the
-        backing client.
-        """
-        if self.key_prefix is None:
-            yield from super().scan_iter(
-                match=match, count=count, _type=_type, **kwargs
-            )
-            return
-        match = self._prefix_key(match if match is not None else "*")
-        backing = self._backing.get()
-        for key in backing.scan_iter(match=match, count=count, _type=_type, **kwargs):
-            yield self._strip_key(key)
 
 
 def _build_backing(cluster: ClusterConfig, decode_responses: bool) -> Any:
@@ -488,9 +362,17 @@ def get_client(use_case: str, *, decode_responses: bool = True) -> RedisClient:
 
         backing = _get_backing(cluster_name, cluster, decode_responses)
         if isinstance(cluster, RedisClusterConfig):
-            client = RedisClusterClient(
-                name, cluster_name, backing, key_prefix=cluster.key_prefix
-            )
+            if cluster.key_prefix is None:
+                client = RedisClusterClient(name, cluster_name, backing)
+            else:
+                # only tests set a key_prefix
+                from sentry_redis_tools.prefixed_client import (
+                    PrefixedRedisClusterClient,
+                )
+
+                client = PrefixedRedisClusterClient(
+                    name, cluster_name, backing, key_prefix=cluster.key_prefix
+                )
         else:
             client = StrictRedisClient(name, cluster_name, backing)
         _clients[key] = client

@@ -24,6 +24,7 @@ from sentry_redis_tools import (
 )
 from sentry_redis_tools import config as config_module
 from sentry_redis_tools import redis_client as redis_client_module
+from sentry_redis_tools.prefixed_client import PrefixedRedisClusterClient
 from tests.conftest import initialize_redis_cluster
 
 try:
@@ -534,6 +535,21 @@ def prefixed(request: pytest.FixtureRequest) -> Iterator[Case]:
             request.param,
             "cluster",
         )
+
+
+def test_key_prefix_picks_the_client_class() -> None:
+    config = {
+        "clusters": {
+            "default": {**CLUSTER, "key_prefix": PREFIX},
+            "plain": CLUSTER,
+            "single": SINGLE,
+        },
+        "routes": {"p": "plain", "s": "single"},
+    }
+    with override_config(config):
+        assert type(get_client("test")) is PrefixedRedisClusterClient
+        assert type(get_client("p")) is RedisClusterClient
+        assert type(get_client("s")) is StrictRedisClient
 
 
 def test_key_prefix_on_the_server(prefixed: Case) -> None:
