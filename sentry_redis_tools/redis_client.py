@@ -10,24 +10,33 @@ Each command through this client basically does the same thing:
 1. Look up the command in the command table
 2. Send the command to the backing client
 
-For pipelines, queued commands go through the same checks as single commands.
+`pipeline()` returns a `RedisClientPipeline`. Each queued command goes
+through the same check as a single command, and `execute()` gives the whole
+queue to `RedisClient._send_pipeline`. `register_script()` returns a
+`RedisClientScript`, and `lock()` returns a redis-py lock that sends its
+commands through the client.
 """
 
 from __future__ import annotations
 
+import hashlib
 import threading
 from typing import (
     TYPE_CHECKING,
     Any,
     Callable,
+    Iterable,
     Mapping,
     NamedTuple,
     NoReturn,
     Optional,
     Sequence,
+    Union,
 )
 
 from redis.client import Pipeline, list_or_args
+from redis.exceptions import NoScriptError
+from redis.lock import Lock
 
 from sentry_redis_tools import config as _config
 from sentry_redis_tools.clients import RedisCluster, StrictRedis
@@ -60,6 +69,7 @@ __all__ = [
     "QueuedCommand",
     "RedisClient",
     "RedisClientPipeline",
+    "RedisClientScript",
     "RedisClusterClient",
     "RedisClusterClientPipeline",
     "StrictRedisClient",
@@ -82,8 +92,6 @@ _REDIS_PY_CLUSTER_BASE_ARGS: Mapping[str, Any] = {
 # True when the cluster class is redis-py-cluster 2.x (redis-py 3.x), False
 # when it is `redis.RedisCluster` (redis-py 4.x).
 _REDIS_PY_CLUSTER: bool = RedisCluster.__module__.startswith("rediscluster")
-
-_NOT_IMPLEMENTED = "{} is not supported yet: see INFRENG-1084"
 
 if _REDIS_PY_CLUSTER:
     from rediscluster.pipeline import ClusterPipeline
@@ -122,6 +130,10 @@ class RedisClient:
 
     # TODO: with redis-py 4+ only (no redis-py-cluster), take the command methods
     # from the `redis.commands` mixins and remove the `__getattr__` forwarding.
+
+    `pipeline` returns a `RedisClientPipeline`, `register_script` a
+    `RedisClientScript` and `lock` a redis-py lock. `pubsub`, `monitor` and
+    `client` raise `UnsupportedCommandError`.
     """
 
     use_case: str
@@ -207,11 +219,31 @@ class RedisClient:
         """
         return send()
 
-    def register_script(self, *args: Any, **kwargs: Any) -> NoReturn:
-        raise NotImplementedError(_NOT_IMPLEMENTED.format("register_script"))
+    def register_script(self, script: Union[str, bytes]) -> RedisClientScript:
+        """
+        A Lua script that runs through this client. No connection opens
+        before the first call.
+        """
+        return RedisClientScript(self, script)
 
-    def lock(self, *args: Any, **kwargs: Any) -> NoReturn:
-        raise NotImplementedError(_NOT_IMPLEMENTED.format("lock"))
+    def lock(
+        self,
+        name: Any,
+        timeout: Optional[float] = None,
+        sleep: float = 0.1,
+        *,
+        lock_class: Optional[type[Any]] = None,
+        **kwargs: Any,
+    ) -> Any:
+        """
+        A redis-py lock on the key `name`. The lock sends its commands and
+        scripts through this client, so they get the command check and the
+        `key_prefix`. Other keyword arguments (`blocking_timeout`,
+        `thread_local`, and `blocking` on redis-py 4.x) go to the lock class.
+        """
+        if lock_class is None:
+            lock_class = _ClientLock
+        return lock_class(self, name, timeout=timeout, sleep=sleep, **kwargs)
 
     def pubsub(self, *args: Any, **kwargs: Any) -> NoReturn:
         raise UnsupportedCommandError("pubsub is not supported")
@@ -402,6 +434,67 @@ class RedisClusterClientPipeline(RedisClientPipeline, ClusterPipeline):  # type:
     def scan_iter(self, *args: Any, **kwargs: Any) -> NoReturn:
         # redis-py-cluster 2.x sends `SCAN` to the nodes at once.
         raise UnsupportedCommandError("scan_iter is not supported in a pipeline")
+
+
+class RedisClientScript:
+    """
+    A Lua script that runs through a `RedisClient`. Get it from
+    `RedisClient.register_script`.
+
+    Call it as a redis-py `Script`: `script(keys=[...], args=[...])`. On a
+    client it sends `EVALSHA`, and `EVAL` when the server does not have the
+    script (`NOSCRIPT`). With `client=<RedisClientPipeline>` it queues `EVAL`,
+    because a `NOSCRIPT` error shows only at `execute()`.
+
+    The commands go through the client, so the keys get the command check
+    and the `key_prefix`, and the prefix is removed from the reply.
+    """
+
+    def __init__(self, registered_client: RedisClient, script: Union[str, bytes]):
+        self.registered_client = registered_client
+        self.script = script
+        body = script.encode("utf-8") if isinstance(script, str) else bytes(script)
+        self.sha = hashlib.sha1(body).hexdigest()
+
+    def __repr__(self) -> str:
+        return f"<{type(self).__name__} sha={self.sha!r}>"
+
+    def __call__(
+        self,
+        keys: Optional[Sequence[Any]] = None,
+        args: Optional[Iterable[Any]] = None,
+        client: Union[RedisClient, RedisClientPipeline, None] = None,
+    ) -> Any:
+        if client is None:
+            client = self.registered_client
+        keys = list(keys or ())
+        values = [*keys, *(args or ())]
+        if isinstance(client, RedisClientPipeline):
+            return client.execute_command("EVAL", self.script, len(keys), *values)
+        if not isinstance(client, RedisClient):
+            raise TypeError(
+                "client must be a RedisClient or a RedisClientPipeline, "
+                f"not {type(client).__name__}"
+            )
+        try:
+            return client.execute_command("EVALSHA", self.sha, len(keys), *values)
+        except NoScriptError:
+            # `EVAL` also caches the script on the server.
+            return client.execute_command("EVAL", self.script, len(keys), *values)
+
+
+class _ClientLock(Lock):  # type: ignore
+    """
+    The redis-py lock of `RedisClient.lock`.
+
+    redis-py keeps the scripts of a lock class on the class. This subclass
+    has its own, so its `RedisClientScript` objects do not replace the
+    scripts that `redis.lock.Lock` uses for plain redis-py clients.
+    """
+
+    lua_release = None
+    lua_extend = None
+    lua_reacquire = None
 
 
 class StrictRedisClient(RedisClient, StrictRedis):  # type: ignore

@@ -9,12 +9,14 @@ from unittest import mock
 import pytest
 import redis
 from redis.exceptions import ResponseError, WatchError
+from redis.lock import Lock
 
 from sentry_redis_tools import (
     ConfigNotSetError,
     NoDefaultClusterError,
     RedisClient,
     RedisClientPipeline,
+    RedisClientScript,
     RedisClusterClient,
     StrictRedisClient,
     UnknownUseCaseError,
@@ -304,10 +306,8 @@ def test_unsupported_command(builds: _BuildCounter, cluster: dict[str, Any]) -> 
 def test_helpers_build_nothing(builds: _BuildCounter, cluster: dict[str, Any]) -> None:
     with override_config({"clusters": {"default": cluster}}):
         client = get_client("a")
-        with pytest.raises(NotImplementedError, match="INFRENG-1084"):
-            client.register_script("return 1")
-        with pytest.raises(NotImplementedError, match="INFRENG-1084"):
-            client.lock("lk", timeout=10)
+        assert isinstance(client.register_script("return 1"), RedisClientScript)
+        client.lock("lk", timeout=10)
     assert builds.calls == 0
 
 
@@ -854,6 +854,49 @@ def _flush_scripts(kind: str) -> None:
         redis.StrictRedis(port=port).script_flush()
 
 
+def _script_exists(kind: str, key: str, sha: str) -> bool:
+    # On a cluster, the script is cached on the primary of the key's slot.
+    port = SINGLE_PORT
+    if kind == "cluster":
+        node = redis.StrictRedis(port=CLUSTER_PORT)
+        slot = node.execute_command("CLUSTER KEYSLOT", key)
+        slots = node.execute_command("CLUSTER SLOTS")
+        [port] = [int(e[2][1]) for e in slots if e[0] <= slot <= e[1]]
+    [exists] = redis.StrictRedis(port=port).script_exists(sha)
+    return bool(exists)
+
+
+def test_registered_script_runs_after_script_flush(
+    kind_case: tuple[str, RedisClient],
+) -> None:
+    kind, c = kind_case
+    script = c.register_script(COUNTER_SCRIPT)
+    assert script(keys=["k"], args=[1]) == 1
+    _flush_scripts(kind)
+    assert not _script_exists(kind, "k", script.sha)
+    # `EVALSHA` fails with `NOSCRIPT`, and `EVAL` runs and caches it.
+    assert script(keys=["k"], args=[2]) == 3
+    assert _script_exists(kind, "k", script.sha)
+    assert script(keys=["k"], args=[3]) == 6
+
+
+def test_registered_script_in_a_pipeline(kind_case: tuple[str, RedisClient]) -> None:
+    kind, c = kind_case
+    script = c.register_script(COUNTER_SCRIPT)
+    _flush_scripts(kind)
+    pipe = c.pipeline(transaction=False)
+    assert script(keys=["k"], args=[1], client=pipe) is pipe
+    pipe.get("k")
+    assert script(keys=["k"], args=[2], client=pipe) is pipe
+    assert pipe.execute() == [1, "1", 3]
+
+
+def test_registered_script_needs_a_use_case_client(single: RedisClient) -> None:
+    script = single.register_script(COUNTER_SCRIPT)
+    with pytest.raises(TypeError):
+        script(keys=["k"], args=[1], client=_plain("single"))
+
+
 def test_redis_py_script_on_single(single: RedisClient) -> None:
     # sentry's `load_redis_script` makes scripts this way.
     script = Script(None, COUNTER_SCRIPT.encode())
@@ -865,6 +908,33 @@ def test_redis_py_script_on_single(single: RedisClient) -> None:
     script(keys=["k"], args=[3], client=pipe)
     script(keys=["k"], args=[4], client=pipe)
     assert pipe.execute() == [6, 10]
+
+
+# Locks.
+
+
+def test_lock(kind_case: tuple[str, RedisClient]) -> None:
+    _, c = kind_case
+    lock = c.lock("lk", timeout=10)
+    assert lock.acquire(blocking=False)
+    assert lock.locked()
+    other = c.lock("lk", timeout=10)
+    assert not other.acquire(blocking=False)
+    lock.release()
+    assert other.acquire(blocking=False)
+    other.release()
+    assert not c.exists("lk")
+
+
+def test_lock_does_not_change_the_redis_py_lock_class(single: RedisClient) -> None:
+    lock = single.lock("lk", timeout=10)
+    assert lock.acquire(blocking=False)
+    lock.release()
+    assert isinstance(type(lock).lua_release, RedisClientScript)
+    assert not isinstance(Lock.lua_release, RedisClientScript)
+    plain = _plain("single").lock("plain", timeout=10)
+    assert plain.acquire(blocking=False)
+    plain.release()
 
 
 # Key prefix.
@@ -1012,3 +1082,28 @@ def test_key_prefix_pipeline_checks_the_prefixed_slot(prefixed: Case) -> None:
     with pytest.raises(RedisClusterException):
         pipe.blpop(["a", "k68769"], timeout=1)
     assert len(pipe) == 0
+
+
+def test_key_prefix_on_script_keys_and_replies(prefixed: Case) -> None:
+    c, t = prefixed.client, prefixed.t
+    script = c.register_script(
+        "redis.call('set', KEYS[1], ARGV[1]); return {KEYS[1], ARGV[1], 7}"
+    )
+    assert script(keys=["s1"], args=["v"]) == [t("s1"), t("v"), 7]
+    pipe = c.pipeline()
+    script(keys=["s2"], args=["w"], client=pipe)
+    assert pipe.execute() == [[t("s2"), t("w"), 7]]
+    plain = _plain_cluster()
+    assert plain.get(f"{PREFIX}s1") == b"v"
+    assert plain.get(f"{PREFIX}s2") == b"w"
+    assert plain.get("s1") is None
+
+
+def test_key_prefix_on_the_lock_key(prefixed: Case) -> None:
+    lock = prefixed.client.lock("lk", timeout=10)
+    assert lock.acquire(blocking=False)
+    plain = _plain_cluster()
+    assert plain.get(f"{PREFIX}lk") is not None
+    assert plain.get("lk") is None
+    lock.release()
+    assert plain.get(f"{PREFIX}lk") is None
