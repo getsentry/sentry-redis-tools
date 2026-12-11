@@ -1,10 +1,10 @@
 """
-Use-case based Redis clent.
+Use-case based Redis client.
 
 `get_client(use_case)` returns a client for the cluster that the config routes the use case to:
 
-- `StrictRedisClient` for a `single` cluster
-- TODO: more backing clients to be added in subsequent PRs
+- `StrictRedisClient` for single node
+- `RedisClusterClient` for a cluster
 
 Each command through this client basically does the same thing:
 1. Look up the command in the command table
@@ -14,12 +14,22 @@ Each command through this client basically does the same thing:
 from __future__ import annotations
 
 import threading
-from typing import Any, Callable, Mapping, NoReturn, Optional
+from typing import Any, Callable, Mapping, NoReturn, Optional, Sequence
+
+from redis.client import list_or_args
 
 from sentry_redis_tools import config as _config
-from sentry_redis_tools.clients import StrictRedis
-from sentry_redis_tools.commands import lookup_command
-from sentry_redis_tools.config import RedisClusterConfig, SingleClusterConfig
+from sentry_redis_tools.clients import RedisCluster, StrictRedis
+from sentry_redis_tools.commands import (
+    key_positions,
+    lookup_command,
+    normalize_args,
+)
+from sentry_redis_tools.config import (
+    ClusterConfig,
+    RedisClusterConfig,
+    SingleClusterConfig,
+)
 from sentry_redis_tools.errors import (
     ConfigNotSetError,
     NoDefaultClusterError,
@@ -27,9 +37,16 @@ from sentry_redis_tools.errors import (
     UnsupportedCommandError,
 )
 from sentry_redis_tools.failover_redis import FailoverRedis
+from sentry_redis_tools.retrying_cluster import RetryingRedisCluster
+
+try:
+    from redis.exceptions import RedisClusterException
+except ImportError:
+    from rediscluster.exceptions import RedisClusterException
 
 __all__ = [
     "RedisClient",
+    "RedisClusterClient",
     "StrictRedisClient",
     "get_client",
 ]
@@ -38,6 +55,17 @@ _DEFAULT_CLUSTER = "default"
 
 # Base arguments of the backing clients. Values from `client_args` will override these.
 _BASE_ARGS: Mapping[str, Any] = {"socket_timeout": 3.0}
+_CLUSTER_BASE_ARGS: Mapping[str, Any] = {**_BASE_ARGS, "max_connections": 16}
+
+# redis-py-cluster 2.x only
+_REDIS_PY_CLUSTER_BASE_ARGS: Mapping[str, Any] = {
+    "max_connections_per_node": True,
+    "skip_full_coverage_check": True,
+}
+
+# True when the cluster class is redis-py-cluster 2.x (redis-py 3.x), False
+# when it is `redis.RedisCluster` (redis-py 4.x).
+_REDIS_PY_CLUSTER: bool = RedisCluster.__module__.startswith("rediscluster")
 
 _NOT_IMPLEMENTED = "{} is not supported yet: see INFRENG-1084"
 
@@ -81,7 +109,8 @@ class RedisClient:
         cluster_name: str,
         backing: _Backing,
     ) -> None:
-        # redis-py `__init__` not called on purpose: it makes a connection pool
+        # redis-py `__init__` not called on purpose: it makes a connection
+        # pool, and the 4.x `RedisCluster` connects
         self.use_case = use_case
         self.cluster_name = cluster_name
         self._backing = backing
@@ -150,18 +179,126 @@ class StrictRedisClient(RedisClient, StrictRedis):  # type: ignore
     """
 
 
-def _build_backing(cluster: SingleClusterConfig, decode_responses: bool) -> Any:
+class RedisClusterClient(RedisClient, RedisCluster):  # type: ignore
+    """
+    The use case client for a `cluster` cluster.
+
+    Multi-key methods behave as the cluster class of the installed redis-py:
+    - redis-py 4.x: keys in different slots raise `RedisClusterException`
+    - redis-py 3.x: redis-py-cluster 2.x runs most of them as single-key
+      commands, so keys in different slots work without atomicity
+    """
+
+    # redis-py-cluster's `pfcount` calls `super(self.__class__, self)`, which
+    # loops forever in a subclass. On 4.x this is the same method.
+    pfcount = StrictRedis.pfcount
+
+    def execute_command(self, *args: Any, **kwargs: Any) -> Any:
+        """
+        Check the command and send it to the backing client
+        """
+        entry = lookup_command(args)
+        positions = key_positions(entry, args)
+        if len(positions) > 1:
+            words = normalize_args(args)
+            if len({self._slot(words[i]) for i in positions}) > 1:
+                raise RedisClusterException(
+                    f"{entry.name} - all keys must map to the same key slot"
+                )
+        return self._backing.get().execute_command(*args, **kwargs)
+
+    def _slot(self, key: Any) -> int:
+        backing = self._backing.get()
+        if _REDIS_PY_CLUSTER:
+            return int(backing.connection_pool.nodes.keyslot(key))
+        return int(backing.keyslot(key))
+
+    def _group_by_slot(self, keys: Sequence[Any]) -> list[list[int]]:
+        """
+        The indexes of `keys`, grouped by slot.
+        """
+        groups: dict[int, list[int]] = {}
+        for index, key in enumerate(keys):
+            groups.setdefault(self._slot(key), []).append(index)
+        return list(groups.values())
+
+    def _sum_by_slot(self, command: str, keys: Sequence[Any]) -> int:
+        return sum(
+            int(self.execute_command(command, *[keys[i] for i in indexes]))
+            for indexes in self._group_by_slot(keys)
+        )
+
+    def delete(self, *keys: Any) -> int:
+        return self._sum_by_slot("DEL", keys)
+
+    def exists(self, *keys: Any) -> int:
+        return self._sum_by_slot("EXISTS", keys)
+
+    def touch(self, *keys: Any) -> int:
+        return self._sum_by_slot("TOUCH", keys)
+
+    def unlink(self, *keys: Any) -> int:
+        return self._sum_by_slot("UNLINK", keys)
+
+    def mget_nonatomic(self, keys: Any, *args: Any) -> list[Any]:
+        names = list_or_args(keys, args)
+        values: list[Any] = [None] * len(names)
+        for indexes in self._group_by_slot(names):
+            reply = self.execute_command("MGET", *[names[i] for i in indexes])
+            for index, value in zip(indexes, reply):
+                values[index] = value
+        return values
+
+    def mset_nonatomic(self, mapping: Mapping[Any, Any]) -> list[Any]:
+        items = list(mapping.items())
+        return [
+            self.execute_command("MSET", *[part for i in indexes for part in items[i]])
+            for indexes in self._group_by_slot([key for key, _ in items])
+        ]
+
+
+def _build_backing(cluster: ClusterConfig, decode_responses: bool) -> Any:
     """
     Build the backing client of a cluster. Base arguments are merged under
     `client_args`.
     """
-    return FailoverRedis(
+    if isinstance(cluster, SingleClusterConfig):
+        return FailoverRedis(
+            **{
+                **_BASE_ARGS,
+                **cluster.client_args,
+                "host": cluster.host,
+                "port": cluster.port,
+                "db": cluster.db,
+                "decode_responses": decode_responses,
+            }
+        )
+
+    if _REDIS_PY_CLUSTER:
+        return RetryingRedisCluster(
+            **{
+                **_CLUSTER_BASE_ARGS,
+                **_REDIS_PY_CLUSTER_BASE_ARGS,
+                **cluster.client_args,
+                # A new list each time: redis-py-cluster changes the dicts.
+                "startup_nodes": [
+                    {"host": host.host, "port": host.port} for host in cluster.hosts
+                ],
+                "read_from_replicas": cluster.read_from_replicas,
+                "decode_responses": decode_responses,
+            }
+        )
+
+    from redis.cluster import ClusterNode
+
+    return RetryingRedisCluster(
         **{
-            **_BASE_ARGS,
+            **_CLUSTER_BASE_ARGS,
             **cluster.client_args,
-            "host": cluster.host,
-            "port": cluster.port,
-            "db": cluster.db,
+            "startup_nodes": [
+                ClusterNode(host.host, host.port) for host in cluster.hosts
+            ],
+            "read_from_replicas": cluster.read_from_replicas,
             "decode_responses": decode_responses,
         }
     )
@@ -175,7 +312,7 @@ _backings: dict[tuple[str, bool], _Backing] = {}
 
 
 def _get_backing(
-    cluster_name: str, cluster: SingleClusterConfig, decode_responses: bool
+    cluster_name: str, cluster: ClusterConfig, decode_responses: bool
 ) -> _Backing:
     key = (cluster_name, decode_responses)
     backing = _backings.get(key)
@@ -211,8 +348,6 @@ def get_client(use_case: str, *, decode_responses: bool = True) -> RedisClient:
             )
         cluster_name = _DEFAULT_CLUSTER
     cluster = state.config.clusters[cluster_name]
-    if isinstance(cluster, RedisClusterConfig):
-        raise NotImplementedError("the cluster kind is not supported yet")
 
     with _cache_lock:
         if _cache_state is not state:
@@ -226,6 +361,11 @@ def get_client(use_case: str, *, decode_responses: bool = True) -> RedisClient:
             return client
 
         backing = _get_backing(cluster_name, cluster, decode_responses)
-        client = StrictRedisClient(name, cluster_name, backing)
+        if isinstance(cluster, RedisClusterConfig):
+            if cluster.key_prefix is not None:
+                raise NotImplementedError("key_prefix is not supported yet")
+            client = RedisClusterClient(name, cluster_name, backing)
+        else:
+            client = StrictRedisClient(name, cluster_name, backing)
         _clients[key] = client
         return client
