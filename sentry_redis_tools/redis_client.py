@@ -254,7 +254,6 @@ class RedisClientPipeline:
     and only the methods below change.
     """
 
-
     # pipeline class returned by the backing client
     _backing_class: type[Any]
 
