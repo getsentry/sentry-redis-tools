@@ -24,6 +24,7 @@ from sentry_redis_tools import (
 )
 from sentry_redis_tools import config as config_module
 from sentry_redis_tools import redis_client as redis_client_module
+from sentry_redis_tools.prefixed_client import PrefixedRedisClusterClient
 from tests.conftest import initialize_redis_cluster
 
 try:
@@ -514,8 +515,107 @@ def test_scan_iter(case: Case) -> None:
     assert list(c.scan_iter(match="b*")) == [case.t("b")]
 
 
-def test_key_prefix_is_not_supported_yet() -> None:
-    cluster = {**CLUSTER, "key_prefix": "test-gw1:"}
-    with override_config({"clusters": {"default": cluster}}):
-        with pytest.raises(NotImplementedError, match="key_prefix"):
-            get_client("a")
+# Key prefix.
+
+PREFIX = "test-gw1:"
+
+# redis-py 4.x sends `KEYS` to one node unless told otherwise. redis-py-cluster
+# 2.x sends it to every primary.
+ALL_PRIMARIES: dict[str, Any] = (
+    {"target_nodes": redis.RedisCluster.PRIMARIES} if redis.VERSION >= (4,) else {}
+)
+
+
+@pytest.fixture(params=[True, False], ids=["decode", "bytes"])
+def prefixed(request: pytest.FixtureRequest) -> Iterator[Case]:
+    _flush("cluster")
+    with override_config({"clusters": {"default": {**CLUSTER, "key_prefix": PREFIX}}}):
+        yield Case(
+            get_client("test", decode_responses=request.param),
+            request.param,
+            "cluster",
+        )
+
+
+def test_key_prefix_picks_the_client_class() -> None:
+    config = {
+        "clusters": {
+            "default": {**CLUSTER, "key_prefix": PREFIX},
+            "plain": CLUSTER,
+            "single": SINGLE,
+        },
+        "routes": {"p": "plain", "s": "single"},
+    }
+    with override_config(config):
+        assert type(get_client("test")) is PrefixedRedisClusterClient
+        assert type(get_client("p")) is RedisClusterClient
+        assert type(get_client("s")) is StrictRedisClient
+
+
+def test_key_prefix_on_the_server(prefixed: Case) -> None:
+    prefixed.client.set("a", "v")
+    plain = _plain_cluster()
+    assert plain.get(f"{PREFIX}a") == b"v"
+    assert plain.get("a") is None
+    assert prefixed.client.key_prefix == PREFIX
+
+
+def _plain_cluster() -> Any:
+    # A cluster client that does not flush.
+    if redis.VERSION >= (4,):
+        return redis.RedisCluster.from_url(f"redis://127.0.0.1:{CLUSTER_PORT}")
+    from rediscluster import RedisCluster
+
+    return RedisCluster(startup_nodes=[{"host": "127.0.0.1", "port": CLUSTER_PORT}])
+
+
+def test_key_prefix_reads_and_replies(prefixed: Case) -> None:
+    c, t = prefixed.client, prefixed.t
+    c.mset_nonatomic({key: f"v{key}" for key in CROSS_SLOT_KEYS})
+    c.set(b"bin", b"x")
+    assert c.get("a") == t("va")
+    assert c.get(b"bin") == t("x")
+    assert c.mget_nonatomic(CROSS_SLOT_KEYS) == [t("va"), t("vb"), t("vc")]
+    assert sorted(c.keys("*", **ALL_PRIMARIES)) == sorted(
+        [t(k) for k in [*CROSS_SLOT_KEYS, "bin"]]
+    )
+    assert sorted(c.scan_iter()) == sorted([t(k) for k in [*CROSS_SLOT_KEYS, "bin"]])
+    assert list(c.scan_iter(match="a*")) == [t("a")]
+    c.set("{u}a", "va")
+    assert c.rename("{u}a", "{u}renamed")
+    assert c.get("{u}renamed") == t("va")
+    assert c.delete("a", "b", "c", "{u}renamed") == 4
+    assert sorted(c.keys(**ALL_PRIMARIES)) == [t("bin")]
+
+
+def test_key_prefix_groups_by_the_prefixed_slot(prefixed: Case) -> None:
+    # "a" and "k68769" share a slot, but their prefixed keys do not.
+    c, t = prefixed.client, prefixed.t
+    keys = ["a", "k68769"]
+    assert c._slot("a") == c._slot("k68769")
+    assert c._slot(f"{PREFIX}a") != c._slot(f"{PREFIX}k68769")
+    assert c.mset_nonatomic({key: key for key in keys}) == [True, True]
+    assert c.mget_nonatomic(keys) == [t(key) for key in keys]
+    assert c.exists(*keys) == 2
+    assert c.delete(*keys) == 2
+
+
+def test_key_prefix_list_pop_reply(prefixed: Case) -> None:
+    c, t = prefixed.client, prefixed.t
+    c.rpush("{q}1", "x")
+    assert c.blpop(["{q}1", "{q}2"], timeout=1) == (t("{q}1"), t("x"))
+
+
+def test_key_prefix_script_reply(prefixed: Case) -> None:
+    c, t = prefixed.client, prefixed.t
+    script = "return {KEYS[1], {KEYS[2], ARGV[1]}}"
+    assert c.eval(script, 2, "{s}a", "{s}b", "v") == [t("{s}a"), [t("{s}b"), t("v")]]
+
+
+def test_key_prefix_refuses_commands_that_see_every_worker(prefixed: Case) -> None:
+    with pytest.raises(UnsupportedCommandError):
+        prefixed.client.scan(0)
+    with pytest.raises(UnsupportedCommandError):
+        prefixed.client.randomkey()
+    with pytest.raises(UnsupportedCommandError):
+        prefixed.client.dbsize()

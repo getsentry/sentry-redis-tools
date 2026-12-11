@@ -362,9 +362,17 @@ def get_client(use_case: str, *, decode_responses: bool = True) -> RedisClient:
 
         backing = _get_backing(cluster_name, cluster, decode_responses)
         if isinstance(cluster, RedisClusterConfig):
-            if cluster.key_prefix is not None:
-                raise NotImplementedError("key_prefix is not supported yet")
-            client = RedisClusterClient(name, cluster_name, backing)
+            if cluster.key_prefix is None:
+                client = RedisClusterClient(name, cluster_name, backing)
+            else:
+                # only tests set a key_prefix
+                from sentry_redis_tools.prefixed_client import (
+                    PrefixedRedisClusterClient,
+                )
+
+                client = PrefixedRedisClusterClient(
+                    name, cluster_name, backing, key_prefix=cluster.key_prefix
+                )
         else:
             client = StrictRedisClient(name, cluster_name, backing)
         _clients[key] = client
