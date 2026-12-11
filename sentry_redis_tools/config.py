@@ -57,7 +57,7 @@ class RedisClusterConfig:
     """
 
     hosts: tuple[HostConfig, ...]
-    readonly_mode: bool = False
+    read_from_replicas: bool = False
     client_args: Mapping[str, Any] = field(default_factory=dict)
     key_prefix: Optional[str] = None
 
@@ -173,7 +173,7 @@ _SINGLE_FIELDS: _Fields = {
 }
 _CLUSTER_FIELDS: _Fields = {
     "hosts": (list, _REQUIRED),
-    "readonly_mode": (bool, False),
+    "read_from_replicas": (bool, False),
     "client_args": (Mapping, {}),
     "key_prefix": (str, None),
 }

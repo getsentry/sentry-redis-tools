@@ -15,6 +15,7 @@ from sentry_redis_tools.errors import (
 
 from sentry_redis_tools.redis_client import (
     RedisClient,
+    RedisClusterClient,
     StrictRedisClient,
     get_client,
 )
@@ -25,6 +26,7 @@ __all__ = [
     "MissingTTLError",
     "NoDefaultClusterError",
     "RedisClient",
+    "RedisClusterClient",
     "SentryRedisToolsError",
     "StrictRedisClient",
     "UnknownUseCaseError",
