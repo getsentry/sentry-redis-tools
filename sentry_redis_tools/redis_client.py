@@ -3,8 +3,8 @@ Use-case based Redis client.
 
 `get_client(use_case)` returns a client for the cluster that the config routes the use case to:
 
-- `StrictRedisClient` for a `single` cluster
-- `RedisClusterClient` for a `cluster` cluster
+- `StrictRedisClient` for single node
+- `RedisClusterClient` for a cluster
 
 Each command through this client basically does the same thing:
 1. Look up the command in the command table
@@ -284,7 +284,7 @@ def _build_backing(cluster: ClusterConfig, decode_responses: bool) -> Any:
                 "startup_nodes": [
                     {"host": host.host, "port": host.port} for host in cluster.hosts
                 ],
-                "readonly_mode": cluster.readonly_mode,
+                "read_from_replicas": cluster.read_from_replicas,
                 "decode_responses": decode_responses,
             }
         )
@@ -298,7 +298,7 @@ def _build_backing(cluster: ClusterConfig, decode_responses: bool) -> Any:
             "startup_nodes": [
                 ClusterNode(host.host, host.port) for host in cluster.hosts
             ],
-            "read_from_replicas": cluster.readonly_mode,
+            "read_from_replicas": cluster.read_from_replicas,
             "decode_responses": decode_responses,
         }
     )
