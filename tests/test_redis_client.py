@@ -304,22 +304,10 @@ def test_unsupported_command(builds: _BuildCounter, cluster: dict[str, Any]) -> 
 def test_helpers_build_nothing(builds: _BuildCounter, cluster: dict[str, Any]) -> None:
     with override_config({"clusters": {"default": cluster}}):
         client = get_client("a")
-        pipe = client.pipeline()
-        assert isinstance(pipe, RedisClientPipeline)
-        repr(pipe)
-        assert len(pipe) == 0
-        with pytest.raises(UnsupportedCommandError):
-            pipe.execute_command("FLUSHDB")
-        assert pipe.execute() == []
-        pipe.reset()
-        with client.pipeline() as other:
-            pass
         with pytest.raises(NotImplementedError, match="INFRENG-1084"):
             client.register_script("return 1")
         with pytest.raises(NotImplementedError, match="INFRENG-1084"):
             client.lock("lk", timeout=10)
-        del pipe, other
-        gc.collect()
     assert builds.calls == 0
 
 
@@ -627,6 +615,34 @@ def kind_case(request: pytest.FixtureRequest) -> Iterator[tuple[str, RedisClient
         yield kind, get_client("test")
 
 
+def test_pipeline_is_the_backing_pipeline(kind_case: tuple[str, RedisClient]) -> None:
+    _, c = kind_case
+    pipe = c.pipeline()
+    assert isinstance(pipe, RedisClientPipeline)
+    assert isinstance(pipe, type(pipe)._backing_class)
+    repr(pipe)
+    assert len(pipe) == 0
+    with pytest.raises(UnsupportedCommandError):
+        pipe.execute_command("FLUSHDB")
+    assert pipe.execute() == []
+    pipe.reset()
+    with c.pipeline() as other:
+        other.set("a", "1")
+    assert len(other) == 0
+    del pipe, other
+    gc.collect()
+
+
+def test_pipeline_refuses_an_unknown_backing_pipeline(
+    kind_case: tuple[str, RedisClient],
+) -> None:
+    _, c = kind_case
+    backing = c._backing.get()
+    with mock.patch.object(type(backing), "pipeline", return_value=object()):
+        with pytest.raises(TypeError, match="expected a"):
+            c.pipeline()
+
+
 def test_pipeline_replies_in_queue_order(kind_case: tuple[str, RedisClient]) -> None:
     _, c = kind_case
     pipe = c.pipeline(transaction=False)
@@ -710,19 +726,8 @@ def test_cluster_pipeline_keeps_the_backing_blocks() -> None:
         lambda c: c.pipeline(True),
         lambda c: c.pipeline(shard_hint="a"),
         lambda c: c.transaction(lambda pipe: None, "a"),
-        lambda c: c.pipeline().watch("a"),
-        lambda c: c.pipeline().multi(),
-        lambda c: c.pipeline().unwatch(),
     ],
-    ids=[
-        "transaction",
-        "positional",
-        "shard-hint",
-        "helper",
-        "watch",
-        "multi",
-        "unwatch",
-    ],
+    ids=["transaction", "positional", "shard-hint", "helper"],
 )
 def test_cluster_refuses_transactions(
     builds: _BuildCounter, call: Callable[[Any], Any]
@@ -731,6 +736,23 @@ def test_cluster_refuses_transactions(
         with pytest.raises(UnsupportedCommandError):
             call(get_client("test"))
     assert builds.calls == 0
+
+
+@pytest.mark.parametrize(
+    "call",
+    [
+        lambda p: p.watch("a"),
+        lambda p: p.multi(),
+        lambda p: p.unwatch(),
+        lambda p: p.transaction(lambda pipe: None, "a"),
+    ],
+    ids=["watch", "multi", "unwatch", "helper"],
+)
+def test_cluster_pipeline_refuses_transactions(call: Callable[[Any], Any]) -> None:
+    with override_config({"clusters": {"default": CLUSTER}}):
+        pipe = get_client("test").pipeline()
+        with pytest.raises(UnsupportedCommandError):
+            call(pipe)
 
 
 @pytest.fixture
