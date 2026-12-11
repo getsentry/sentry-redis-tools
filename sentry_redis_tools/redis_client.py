@@ -10,11 +10,7 @@ Each command through this client basically does the same thing:
 1. Look up the command in the command table
 2. Send the command to the backing client
 
-`pipeline()` returns a `RedisClientPipeline`. Each queued command goes
-through the same check as a single command, and `execute()` gives the whole
-queue to `RedisClient._send_pipeline`. `register_script()` returns a
-`RedisClientScript`, and `lock()` returns a redis-py lock that sends its
-commands through the client.
+For pipelines, queued commands go through the same checks as single commands.
 """
 
 from __future__ import annotations
@@ -130,10 +126,6 @@ class RedisClient:
 
     # TODO: with redis-py 4+ only (no redis-py-cluster), take the command methods
     # from the `redis.commands` mixins and remove the `__getattr__` forwarding.
-
-    `pipeline` returns a `RedisClientPipeline`, `register_script` a
-    `RedisClientScript` and `lock` a redis-py lock. `pubsub`, `monitor` and
-    `client` raise `UnsupportedCommandError`.
     """
 
     use_case: str
@@ -221,8 +213,7 @@ class RedisClient:
 
     def register_script(self, script: Union[str, bytes]) -> RedisClientScript:
         """
-        A Lua script that runs through this client. No connection opens
-        before the first call.
+        A Lua script that runs through this client
         """
         return RedisClientScript(self, script)
 
@@ -236,10 +227,7 @@ class RedisClient:
         **kwargs: Any,
     ) -> Any:
         """
-        A redis-py lock on the key `name`. The lock sends its commands and
-        scripts through this client, so they get the command check and the
-        `key_prefix`. Other keyword arguments (`blocking_timeout`,
-        `thread_local`, and `blocking` on redis-py 4.x) go to the lock class.
+        A redis-py lock on the key `name`
         """
         if lock_class is None:
             lock_class = _ClientLock
@@ -438,16 +426,7 @@ class RedisClusterClientPipeline(RedisClientPipeline, ClusterPipeline):  # type:
 
 class RedisClientScript:
     """
-    A Lua script that runs through a `RedisClient`. Get it from
-    `RedisClient.register_script`.
-
-    Call it as a redis-py `Script`: `script(keys=[...], args=[...])`. On a
-    client it sends `EVALSHA`, and `EVAL` when the server does not have the
-    script (`NOSCRIPT`). With `client=<RedisClientPipeline>` it queues `EVAL`,
-    because a `NOSCRIPT` error shows only at `execute()`.
-
-    The commands go through the client, so the keys get the command check
-    and the `key_prefix`, and the prefix is removed from the reply.
+    A Lua script that runs through a `RedisClient`
     """
 
     def __init__(self, registered_client: RedisClient, script: Union[str, bytes]):
@@ -485,11 +464,7 @@ class RedisClientScript:
 
 class _ClientLock(Lock):  # type: ignore
     """
-    The redis-py lock of `RedisClient.lock`.
-
-    redis-py keeps the scripts of a lock class on the class. This subclass
-    has its own, so its `RedisClientScript` objects do not replace the
-    scripts that `redis.lock.Lock` uses for plain redis-py clients.
+    The redis-py lock of `RedisClient.lock`
     """
 
     lua_release = None
