@@ -15,19 +15,24 @@ For pipelines, queued commands go through the same checks as single commands.
 
 from __future__ import annotations
 
+import hashlib
 import threading
 from typing import (
     TYPE_CHECKING,
     Any,
     Callable,
+    Iterable,
     Mapping,
     NamedTuple,
     NoReturn,
     Optional,
     Sequence,
+    Union,
 )
 
 from redis.client import Pipeline, list_or_args
+from redis.exceptions import NoScriptError
+from redis.lock import Lock
 
 from sentry_redis_tools import config as _config
 from sentry_redis_tools.clients import RedisCluster, StrictRedis
@@ -60,6 +65,7 @@ __all__ = [
     "QueuedCommand",
     "RedisClient",
     "RedisClientPipeline",
+    "RedisClientScript",
     "RedisClusterClient",
     "RedisClusterClientPipeline",
     "StrictRedisClient",
@@ -82,8 +88,6 @@ _REDIS_PY_CLUSTER_BASE_ARGS: Mapping[str, Any] = {
 # True when the cluster class is redis-py-cluster 2.x (redis-py 3.x), False
 # when it is `redis.RedisCluster` (redis-py 4.x).
 _REDIS_PY_CLUSTER: bool = RedisCluster.__module__.startswith("rediscluster")
-
-_NOT_IMPLEMENTED = "{} is not supported yet: see INFRENG-1084"
 
 if _REDIS_PY_CLUSTER:
     from rediscluster.pipeline import ClusterPipeline
@@ -207,11 +211,28 @@ class RedisClient:
         """
         return send()
 
-    def register_script(self, *args: Any, **kwargs: Any) -> NoReturn:
-        raise NotImplementedError(_NOT_IMPLEMENTED.format("register_script"))
+    def register_script(self, script: Union[str, bytes]) -> RedisClientScript:
+        """
+        A Lua script that runs through this client
+        """
+        return RedisClientScript(self, script)
 
-    def lock(self, *args: Any, **kwargs: Any) -> NoReturn:
-        raise NotImplementedError(_NOT_IMPLEMENTED.format("lock"))
+    def lock(
+        self,
+        name: Any,
+        timeout: Optional[float] = None,
+        sleep: float = 0.1,
+        *,
+        lock_class: Optional[type[Any]] = None,
+        **kwargs: Any,
+    ) -> Any:
+        """
+        A redis-py lock on the key `name`
+        """
+        if lock_class is None:
+            lock_class = _ClientLock
+        lock_class = _client_lock_class(lock_class)
+        return lock_class(self, name, timeout=timeout, sleep=sleep, **kwargs)
 
     def pubsub(self, *args: Any, **kwargs: Any) -> NoReturn:
         raise UnsupportedCommandError("pubsub is not supported")
@@ -402,6 +423,78 @@ class RedisClusterClientPipeline(RedisClientPipeline, ClusterPipeline):  # type:
     def scan_iter(self, *args: Any, **kwargs: Any) -> NoReturn:
         # redis-py-cluster 2.x sends `SCAN` to the nodes at once.
         raise UnsupportedCommandError("scan_iter is not supported in a pipeline")
+
+
+class RedisClientScript:
+    """
+    A Lua script that runs through a `RedisClient`
+    """
+
+    def __init__(self, registered_client: RedisClient, script: Union[str, bytes]):
+        self.registered_client = registered_client
+        self.script = script
+        body = script.encode("utf-8") if isinstance(script, str) else bytes(script)
+        self.sha = hashlib.sha1(body).hexdigest()
+
+    def __repr__(self) -> str:
+        return f"<{type(self).__name__} sha={self.sha!r}>"
+
+    def __call__(
+        self,
+        keys: Optional[Sequence[Any]] = None,
+        args: Optional[Iterable[Any]] = None,
+        client: Union[RedisClient, RedisClientPipeline, None] = None,
+    ) -> Any:
+        if client is None:
+            client = self.registered_client
+        keys = list(keys or ())
+        values = [*keys, *(args or ())]
+        if isinstance(client, RedisClientPipeline):
+            return client.execute_command("EVAL", self.script, len(keys), *values)
+        if not isinstance(client, RedisClient):
+            raise TypeError(
+                "client must be a RedisClient or a RedisClientPipeline, "
+                f"not {type(client).__name__}"
+            )
+        try:
+            return client.execute_command("EVALSHA", self.sha, len(keys), *values)
+        except NoScriptError:
+            # `EVAL` also caches the script on the server.
+            return client.execute_command("EVAL", self.script, len(keys), *values)
+
+
+class _ClientLock(Lock):  # type: ignore
+    """
+    The redis-py lock of `RedisClient.lock`
+    """
+
+    lua_release = None
+    lua_extend = None
+    lua_reacquire = None
+
+
+_client_lock_classes_lock = threading.Lock()
+_client_lock_classes: dict[type[Any], type[Any]] = {}
+
+
+def _client_lock_class(lock_class: type[Any]) -> type[Any]:
+    """
+    A subclass of `lock_class` with its own Lua scripts.
+
+    redis-py saves the scripts of a lock on its class the first time
+    a lock is made, so a `RedisClientScript` saved on a class that
+    plain redis-py clients also use breaks their locks.
+    """
+    if issubclass(lock_class, _ClientLock):
+        return lock_class
+    with _client_lock_classes_lock:
+        if lock_class not in _client_lock_classes:
+            _client_lock_classes[lock_class] = type(
+                f"_Client{lock_class.__name__}",
+                (lock_class,),
+                {"lua_release": None, "lua_extend": None, "lua_reacquire": None},
+            )
+        return _client_lock_classes[lock_class]
 
 
 class StrictRedisClient(RedisClient, StrictRedis):  # type: ignore
