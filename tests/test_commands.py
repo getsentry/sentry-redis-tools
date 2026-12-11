@@ -11,6 +11,7 @@ from sentry_redis_tools.commands import (
     command_name,
     created_key_positions,
     key_positions,
+    key_slot,
     lookup_command,
     normalize_args,
 )
@@ -513,3 +514,39 @@ def test_each_client_method_has_an_entry(cls: type) -> None:
             continue
         missing.append(f"{method} ({command})")
     assert missing == []
+
+
+# Hash slots.
+
+
+def test_key_slot_reference_value() -> None:
+    # The CRC16 check value of the Redis Cluster spec is 0x31C3.
+    assert key_slot("123456789") == 0x31C3 % 16384 == 12739
+
+
+def test_key_slot_hash_tag() -> None:
+    assert key_slot("{a}x") == key_slot("{a}y") == key_slot("a")
+    assert key_slot(b"{a}x") == key_slot("a")
+    # An empty tag hashes the whole key.
+    assert key_slot("{}x") != key_slot("x")
+    # Only the first tag counts.
+    assert key_slot("{x}{y}") == key_slot("x")
+
+
+@pytest.mark.parametrize(
+    "key", ["a", "{a}x", b"{a}y", "a{}{b}", "{}x", "\u00e9", b"\xff", 7, 1.5]
+)
+def test_key_slot_matches_the_cluster_client(key: object) -> None:
+    if redis.VERSION >= (4,):
+        cluster = RedisCluster.from_url(f"redis://127.0.0.1:{SERVER_PORT}")
+        expected = cluster.keyslot(key)
+    else:
+        cluster = RedisCluster(
+            startup_nodes=[{"host": "127.0.0.1", "port": SERVER_PORT}]
+        )
+        expected = cluster.connection_pool.nodes.keyslot(key)
+    assert key_slot(key) == expected
+
+
+def test_key_slot_of_a_memoryview() -> None:
+    assert key_slot(memoryview(b"{a}x")) == key_slot(b"{a}x")

@@ -11,6 +11,12 @@ Each command through this client basically does the same thing:
 2. Send the command to the backing client
 
 For pipelines, queued commands go through the same checks as single commands.
+
+With a metrics backend in `set_config`, each command sent records
+`redis.client.command` and `redis.client.duration`, tagged by use case,
+cluster, kind and command. Errors from the backing client record
+`redis.client.error`. On the single kind, a command or transaction whose keys
+are in more than one hash slot records `redis.client.crossslot`.
 """
 
 from __future__ import annotations
@@ -18,6 +24,7 @@ from __future__ import annotations
 import functools
 import hashlib
 import threading
+import time
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -40,6 +47,7 @@ from sentry_redis_tools.clients import RedisCluster, StrictRedis
 from sentry_redis_tools.commands import (
     CommandInfo,
     key_positions,
+    key_slot,
     lookup_command,
     normalize_args,
 )
@@ -55,6 +63,7 @@ from sentry_redis_tools.errors import (
     UnsupportedCommandError,
 )
 from sentry_redis_tools.failover_redis import FailoverRedis
+from sentry_redis_tools.metrics import Metrics
 from sentry_redis_tools.retrying_cluster import RetryingRedisCluster
 
 try:
@@ -118,7 +127,13 @@ class _Backing:
 
 # Attributes that `RedisClient.__init__` sets. `__getattr__` never forwards
 # them, so a client that was not initialized does not build a backing client.
-_OWN_ATTRIBUTES: frozenset[str] = frozenset(["use_case", "cluster_name", "_backing"])
+_OWN_ATTRIBUTES: frozenset[str] = frozenset(
+    ["use_case", "cluster_name", "_backing", "_metrics"]
+)
+
+# The `command` tag of a pipeline `execute()` that is not a transaction. A
+# transaction uses `MULTI`.
+_PIPELINE_COMMAND = "PIPELINE"
 
 
 class RedisClient:
@@ -132,18 +147,24 @@ class RedisClient:
     use_case: str
     cluster_name: str
     _pipeline_class: type[RedisClientPipeline]
+    # The `kind` metric tag: the config kind name.
+    _kind: str
 
     def __init__(
         self,
         use_case: str,
         cluster_name: str,
         backing: _Backing,
+        *,
+        metrics: Optional[Metrics] = None,
     ) -> None:
         # redis-py `__init__` not called on purpose: it makes a connection
         # pool, and the 4.x `RedisCluster` connects
         self.use_case = use_case
         self.cluster_name = cluster_name
         self._backing = backing
+        # None records nothing
+        self._metrics = metrics
 
     def __getattr__(self, name: str) -> Any:
         # Disable attribute forwarding so we don't end up doing stuff like copying
@@ -177,8 +198,102 @@ class RedisClient:
         Check the command and send it to the backing client.
         """
         entry, args = self._prepare(args)
-        reply = self._backing.get().execute_command(*args, **kwargs)
+        reply = self._send(entry, args, kwargs)
         return self._strip_reply(entry, reply)
+
+    def _send(
+        self, entry: CommandInfo, args: tuple[Any, ...], kwargs: Mapping[str, Any]
+    ) -> Any:
+        """
+        Send one command to the backing client and record its metrics.
+        """
+        metrics = self._metrics
+        if metrics is None:
+            return self._backing.get().execute_command(*args, **kwargs)
+        start = time.monotonic()
+        try:
+            reply = self._backing.get().execute_command(*args, **kwargs)
+        except Exception as e:
+            self._record_command(metrics, entry, args, time.monotonic() - start, e)
+            raise
+        self._record_command(metrics, entry, args, time.monotonic() - start, None)
+        return reply
+
+    # Metrics.
+
+    def _record_command(
+        self,
+        metrics: Metrics,
+        entry: CommandInfo,
+        args: Sequence[Any],
+        duration: float,
+        error: Optional[Exception],
+    ) -> None:
+        """
+        Record one command that was sent at once, not in a pipeline queue.
+        `args` are the arguments as the caller gave them.
+        """
+        name = entry.name
+        metrics.increment(
+            "redis.client.command", tags=self._command_tags(name, pipeline=False)
+        )
+        if self._kind == "single":
+            self._record_crossslot(metrics, name, [(entry, args)])
+        if error is not None:
+            self._record_error(metrics, name, error)
+        metrics.timing("redis.client.duration", duration, tags=self._unit_tags(name))
+
+    def _unit_tags(self, command: str) -> dict[str, str]:
+        return {
+            "use_case": self.use_case,
+            "cluster": self.cluster_name,
+            "kind": self._kind,
+            "command": command,
+        }
+
+    def _command_tags(self, command: str, pipeline: bool) -> dict[str, str]:
+        return {
+            **self._unit_tags(command),
+            "pipeline": "true" if pipeline else "false",
+        }
+
+    def _record_error(self, metrics: Metrics, command: str, error: Exception) -> None:
+        metrics.increment(
+            "redis.client.error",
+            tags={
+                "use_case": self.use_case,
+                "cluster": self.cluster_name,
+                "command": command,
+                "error": type(error).__name__,
+            },
+        )
+
+    def _record_crossslot(
+        self,
+        metrics: Metrics,
+        command: str,
+        calls: Iterable[tuple[CommandInfo, Sequence[Any]]],
+    ) -> None:
+        """
+        Count one `redis.client.crossslot` when the keys of `calls` together
+        are in more than one hash slot.
+        """
+        slots: set[int] = set()
+        for entry, args in calls:
+            positions = key_positions(entry, args)
+            if not positions:
+                continue
+            words = normalize_args(args)
+            slots.update(key_slot(words[i]) for i in positions)
+        if len(slots) > 1:
+            metrics.increment(
+                "redis.client.crossslot",
+                tags={
+                    "use_case": self.use_case,
+                    "cluster": self.cluster_name,
+                    "command": command,
+                },
+            )
 
     def _prepare(self, args: Sequence[Any]) -> tuple[CommandInfo, tuple[Any, ...]]:
         """
@@ -208,9 +323,49 @@ class RedisClient:
         send: Callable[[], list[Any]],
     ) -> list[Any]:
         """
-        Hook called when a pipeline is executed
+        Hook called when a pipeline is executed. The default records the metrics of the
+        queue and of `send`, and returns the replies of `send` unchanged
         """
-        return send()
+        metrics = self._metrics
+        if metrics is None:
+            return send()
+        unit = "MULTI" if transaction else _PIPELINE_COMMAND
+        for command in commands:
+            metrics.increment(
+                "redis.client.command",
+                tags=self._command_tags(command.entry.name, pipeline=True),
+            )
+        if self._kind == "single":
+            if transaction:
+                # All keys of a transaction must be in one slot on a cluster.
+                self._record_crossslot(
+                    metrics, unit, [(c.entry, c.args) for c in commands]
+                )
+            else:
+                # Each command of a pipeline goes to the node of its own keys.
+                for command in commands:
+                    self._record_crossslot(
+                        metrics, command.entry.name, [(command.entry, command.args)]
+                    )
+        start = time.monotonic()
+        try:
+            replies = send()
+        except Exception as e:
+            self._record_error(metrics, unit, e)
+            metrics.timing(
+                "redis.client.duration",
+                time.monotonic() - start,
+                tags=self._unit_tags(unit),
+            )
+            raise
+        duration = time.monotonic() - start
+        # With `raise_on_error=False`, a failed command gives its exception
+        # as its reply.
+        for command, reply in zip(commands, replies):
+            if isinstance(reply, Exception):
+                self._record_error(metrics, command.entry.name, reply)
+        metrics.timing("redis.client.duration", duration, tags=self._unit_tags(unit))
+        return replies
 
     def register_script(self, script: Union[str, bytes]) -> RedisClientScript:
         """
@@ -315,13 +470,26 @@ class RedisClientPipeline:
         """
         Check the command, add the key prefix, and queue the command.
 
+        A queued command records its metrics at `execute()`. A command sent
+        at once (after `watch()`) records them here, as a single command.
         """
         client = self._use_case_client
         entry, sent_args = client._prepare(args)
-        result = super().execute_command(*sent_args, **kwargs)  # type: ignore[misc]
+        metrics = client._metrics
+        start = time.monotonic()
+        try:
+            result = super().execute_command(*sent_args, **kwargs)  # type: ignore[misc]
+        except Exception as e:
+            if metrics is not None:
+                client._record_command(
+                    metrics, entry, args, time.monotonic() - start, e
+                )
+            raise
         if result is self:
             self._use_case_queue.append(QueuedCommand(entry, tuple(args), sent_args))
             return self
+        if metrics is not None:
+            client._record_command(metrics, entry, args, time.monotonic() - start, None)
         return client._strip_reply(entry, result)
 
     def _send_queue(self, raise_on_error: bool) -> list[Any]:
@@ -334,6 +502,9 @@ class RedisClientPipeline:
         reply.
         """
         queue = self._use_case_queue
+        if not queue and not getattr(self, "watching", False):
+            # The backing pipeline sends nothing, so the hook does not run.
+            return self._send_queue(raise_on_error)
         transaction = self._use_case_transaction or bool(
             getattr(self, "explicit_transaction", False)
         )
@@ -485,6 +656,7 @@ class StrictRedisClient(RedisClient, StrictRedis):  # type: ignore
     """
 
     _pipeline_class = StrictRedisClientPipeline
+    _kind = "single"
 
 
 class RedisClusterClient(RedisClient, RedisCluster):  # type: ignore
@@ -501,6 +673,7 @@ class RedisClusterClient(RedisClient, RedisCluster):  # type: ignore
     """
 
     _pipeline_class = RedisClusterClientPipeline
+    _kind = "cluster"
 
     # redis-py-cluster's `pfcount` calls `super(self.__class__, self)`, which
     # loops forever in a subclass. On 4.x this is the same method.
@@ -691,7 +864,9 @@ def get_client(use_case: str, *, decode_responses: bool = True) -> RedisClient:
         backing = _get_backing(cluster_name, cluster, decode_responses)
         if isinstance(cluster, RedisClusterConfig):
             if cluster.key_prefix is None:
-                client = RedisClusterClient(name, cluster_name, backing)
+                client = RedisClusterClient(
+                    name, cluster_name, backing, metrics=state.metrics
+                )
             else:
                 # only tests set a key_prefix
                 from sentry_redis_tools.prefixed_client import (
@@ -699,9 +874,15 @@ def get_client(use_case: str, *, decode_responses: bool = True) -> RedisClient:
                 )
 
                 client = PrefixedRedisClusterClient(
-                    name, cluster_name, backing, key_prefix=cluster.key_prefix
+                    name,
+                    cluster_name,
+                    backing,
+                    key_prefix=cluster.key_prefix,
+                    metrics=state.metrics,
                 )
         else:
-            client = StrictRedisClient(name, cluster_name, backing)
+            client = StrictRedisClient(
+                name, cluster_name, backing, metrics=state.metrics
+            )
         _clients[key] = client
         return client

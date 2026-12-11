@@ -19,6 +19,7 @@ Flags are "may" flags. They are fixed per command, not per call:
 - `blocking`: the server flags the command `blocking`
 """
 
+import binascii
 from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Callable, Literal, Mapping, NamedTuple, Optional, Sequence, TypedDict
@@ -497,3 +498,34 @@ def created_key_positions(entry: CommandInfo, args: Sequence[object]) -> list[in
     if entry.created_keys == "option":
         return positions[1:]
     return positions[-1:]
+
+
+# The number of hash slots of a Redis Cluster
+HASH_SLOTS = 16384
+
+
+def _key_bytes(key: object) -> bytes:
+    """
+    A key as the redis-py default encoder sends it (UTF-8 for `str`)
+    """
+    if isinstance(key, bytes):
+        return key
+    if isinstance(key, memoryview):
+        return key.tobytes()
+    if isinstance(key, float):
+        return repr(key).encode("utf-8")
+    return str(key).encode("utf-8")
+
+
+def key_slot(key: object) -> int:
+    """
+    The Redis Cluster hash slot of a key: CRC16 of the key, or of its hash tag
+    (the part between the first `{` and the next `}`, when not empty), modulo 16384
+    """
+    data = _key_bytes(key)
+    start = data.find(b"{")
+    if start != -1:
+        end = data.find(b"}", start + 1)
+        if end > start + 1:
+            data = data[start + 1 : end]
+    return binascii.crc_hqx(data, 0) % HASH_SLOTS
