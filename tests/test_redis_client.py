@@ -983,3 +983,32 @@ def test_key_prefix_in_pipelines(prefixed: Case) -> None:
     plain = _plain_cluster()
     assert plain.get(f"{PREFIX}a") == b"1"
     assert plain.get("a") is None
+
+
+@pytest.mark.parametrize(
+    "queue",
+    [
+        lambda p: p.blpop(CROSS_SLOT_KEYS, timeout=1),
+        lambda p: p.zunionstore("d", CROSS_SLOT_KEYS),
+        lambda p: p.exists(*CROSS_SLOT_KEYS),
+    ],
+    ids=["blpop", "zunionstore", "exists"],
+)
+def test_cluster_pipeline_refuses_cross_slot_keys_when_queued(
+    queue: Callable[[Any], Any],
+) -> None:
+    _flush("cluster")
+    with override_config({"clusters": {"default": CLUSTER}}):
+        pipe = get_client("test").pipeline()
+        pipe.set("a", "1")
+        with pytest.raises(RedisClusterException):
+            queue(pipe)
+        assert pipe.execute() == [True]
+
+
+def test_key_prefix_pipeline_checks_the_prefixed_slot(prefixed: Case) -> None:
+    # "a" and "k68769" share a slot, but their prefixed keys do not.
+    pipe = prefixed.client.pipeline()
+    with pytest.raises(RedisClusterException):
+        pipe.blpop(["a", "k68769"], timeout=1)
+    assert len(pipe) == 0

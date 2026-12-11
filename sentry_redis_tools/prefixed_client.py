@@ -79,7 +79,9 @@ class PrefixedRedisClusterClient(_redis_client.RedisClusterClient):
             raise UnsupportedCommandError(
                 f"redis command {entry.name!r} is not supported with a key_prefix"
             )
-        return entry, self._prefix_args(entry, args)
+        prefixed = self._prefix_args(entry, args)
+        self._check_slots(entry, prefixed)
+        return entry, prefixed
 
     def _group_by_slot(self, keys: Sequence[Any]) -> list[list[int]]:
         """

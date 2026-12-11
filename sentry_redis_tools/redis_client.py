@@ -449,6 +449,18 @@ class RedisClusterClient(RedisClient, RedisCluster):  # type: ignore
         Check the command and send it to the backing client
         """
         entry = lookup_command(args)
+        self._check_slots(entry, args)
+        return self._backing.get().execute_command(*args, **kwargs)
+
+    def _prepare(self, args: Sequence[Any]) -> tuple[CommandInfo, tuple[Any, ...]]:
+        entry = lookup_command(args)
+        self._check_slots(entry, args)
+        return entry, tuple(args)
+
+    def _check_slots(self, entry: CommandInfo, args: Sequence[Any]) -> None:
+        """
+        Raise if the keys of the command are in different slots
+        """
         positions = key_positions(entry, args)
         if len(positions) > 1:
             words = normalize_args(args)
@@ -456,7 +468,6 @@ class RedisClusterClient(RedisClient, RedisCluster):  # type: ignore
                 raise RedisClusterException(
                     f"{entry.name} - all keys must map to the same key slot"
                 )
-        return self._backing.get().execute_command(*args, **kwargs)
 
     def _slot(self, key: Any) -> int:
         backing = self._backing.get()
