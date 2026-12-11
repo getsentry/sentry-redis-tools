@@ -91,7 +91,7 @@ def test_model_defaults() -> None:
     assert (single.port, single.db, dict(single.client_args)) == (6379, 0, {})
 
     cluster = RedisClusterConfig(hosts=(HostConfig(host="localhost", port=7000),))
-    assert cluster.readonly_mode is False
+    assert cluster.read_from_replicas is False
     assert dict(cluster.client_args) == {}
     assert cluster.key_prefix is None
 
@@ -115,7 +115,7 @@ def test_set_config_builds_model_with_defaults() -> None:
     )
     assert state.config.clusters["processing"] == RedisClusterConfig(
         hosts=(HostConfig(host="rc-processing.sentry.", port=6379),),
-        readonly_mode=False,
+        read_from_replicas=False,
         client_args={},
         key_prefix=None,
     )
@@ -153,7 +153,7 @@ def test_set_config_keeps_given_fields() -> None:
             "cluster": {
                 "kind": "cluster",
                 "hosts": [{"host": "localhost", "port": 7000}],
-                "readonly_mode": True,
+                "read_from_replicas": True,
                 "client_args": {"max_connections": 4},
             },
         },
@@ -169,7 +169,7 @@ def test_set_config_keeps_given_fields() -> None:
     )
     assert clusters["cluster"] == RedisClusterConfig(
         hosts=(HostConfig(host="localhost", port=7000),),
-        readonly_mode=True,
+        read_from_replicas=True,
         client_args={"max_connections": 4},
     )
     assert dict(_state().config.routes) == {}
@@ -349,12 +349,12 @@ def test_several_problems_raise_one_error() -> None:
                     "a": {
                         "kind": "cluster",
                         "hosts": [{"host": "h", "port": 7000}],
-                        "readonly_mode": "yes",
+                        "read_from_replicas": "yes",
                     }
                 }
             },
-            "clusters.a.readonly_mode: expected bool, got str",
-            id="cluster readonly_mode not a bool",
+            "clusters.a.read_from_replicas: expected bool, got str",
+            id="cluster read_from_replicas not a bool",
         ),
         pytest.param(
             {
