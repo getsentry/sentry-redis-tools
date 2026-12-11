@@ -937,6 +937,23 @@ def test_lock_does_not_change_the_redis_py_lock_class(single: RedisClient) -> No
     plain.release()
 
 
+def test_lock_with_the_redis_py_lock_class(
+    single: RedisClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # As if no plain redis-py lock was made yet, so the scripts are not set.
+    for name in ("lua_release", "lua_extend", "lua_reacquire"):
+        monkeypatch.setattr(Lock, name, None)
+    lock = single.lock("lk", timeout=10, lock_class=Lock)
+    assert isinstance(lock, Lock)
+    assert type(lock) is not Lock
+    assert lock.acquire(blocking=False)
+    lock.release()
+    assert not isinstance(Lock.lua_release, RedisClientScript)
+    plain = _plain("single").lock("plain", timeout=10)
+    assert plain.acquire(blocking=False)
+    plain.release()
+
+
 # Key prefix.
 
 PREFIX = "test-gw1:"

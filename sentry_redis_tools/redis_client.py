@@ -231,6 +231,7 @@ class RedisClient:
         """
         if lock_class is None:
             lock_class = _ClientLock
+        lock_class = _client_lock_class(lock_class)
         return lock_class(self, name, timeout=timeout, sleep=sleep, **kwargs)
 
     def pubsub(self, *args: Any, **kwargs: Any) -> NoReturn:
@@ -470,6 +471,30 @@ class _ClientLock(Lock):  # type: ignore
     lua_release = None
     lua_extend = None
     lua_reacquire = None
+
+
+_client_lock_classes_lock = threading.Lock()
+_client_lock_classes: dict[type[Any], type[Any]] = {}
+
+
+def _client_lock_class(lock_class: type[Any]) -> type[Any]:
+    """
+    A subclass of `lock_class` with its own Lua scripts.
+
+    redis-py saves the scripts of a lock on its class the first time
+    a lock is made, so a `RedisClientScript` saved on a class that
+    plain redis-py clients also use breaks their locks.
+    """
+    if issubclass(lock_class, _ClientLock):
+        return lock_class
+    with _client_lock_classes_lock:
+        if lock_class not in _client_lock_classes:
+            _client_lock_classes[lock_class] = type(
+                f"_Client{lock_class.__name__}",
+                (lock_class,),
+                {"lua_release": None, "lua_extend": None, "lua_reacquire": None},
+            )
+        return _client_lock_classes[lock_class]
 
 
 class StrictRedisClient(RedisClient, StrictRedis):  # type: ignore
