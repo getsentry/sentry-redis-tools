@@ -10,6 +10,8 @@ from __future__ import annotations
 
 from typing import Any, Iterator, Optional, Sequence
 
+from sentry_redis_tools.metrics import Metrics
+
 from sentry_redis_tools import redis_client as _redis_client
 from sentry_redis_tools.commands import (
     CommandInfo,
@@ -45,9 +47,15 @@ class PrefixedRedisClusterClient(_redis_client.RedisClusterClient):
     key_prefix: str
 
     def __init__(
-        self, use_case: str, cluster_name: str, backing: Any, *, key_prefix: str
+        self,
+        use_case: str,
+        cluster_name: str,
+        backing: Any,
+        *,
+        key_prefix: str,
+        metrics: Optional[Metrics] = None,
     ) -> None:
-        super().__init__(use_case, cluster_name, backing)
+        super().__init__(use_case, cluster_name, backing, metrics=metrics)
         self.key_prefix = key_prefix
 
     def __getattr__(self, name: str) -> Any:
