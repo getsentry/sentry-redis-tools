@@ -65,13 +65,23 @@ class PrefixedRedisClusterClient(_redis_client.RedisClusterClient):
         """
         Add the key prefix, send the command, and remove the key prefix from the reply
         """
+        entry, args = self._prepare(args)
+        reply = super().execute_command(*args, **kwargs)
+        return self._strip_reply(entry, reply)
+
+    def _prepare(self, args: Sequence[Any]) -> tuple[CommandInfo, tuple[Any, ...]]:
+        """
+        Check the command and add the key prefix to its keys. Pipelines
+        call this for each queued command
+        """
         entry = lookup_command(args)
         if entry.name in _UNSUPPORTED:
             raise UnsupportedCommandError(
                 f"redis command {entry.name!r} is not supported with a key_prefix"
             )
-        reply = super().execute_command(*self._prefix_args(entry, args), **kwargs)
-        return self._strip_reply(entry, reply)
+        prefixed = self._prefix_args(entry, args)
+        self._check_slots(entry, prefixed)
+        return entry, prefixed
 
     def _group_by_slot(self, keys: Sequence[Any]) -> list[list[int]]:
         """

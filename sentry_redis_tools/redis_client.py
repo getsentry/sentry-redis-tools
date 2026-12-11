@@ -9,18 +9,30 @@ Use-case based Redis client.
 Each command through this client basically does the same thing:
 1. Look up the command in the command table
 2. Send the command to the backing client
+
+For pipelines, queued commands go through the same checks as single commands.
 """
 
 from __future__ import annotations
 
 import threading
-from typing import Any, Callable, Mapping, NoReturn, Optional, Sequence
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    Callable,
+    Mapping,
+    NamedTuple,
+    NoReturn,
+    Optional,
+    Sequence,
+)
 
-from redis.client import list_or_args
+from redis.client import Pipeline, list_or_args
 
 from sentry_redis_tools import config as _config
 from sentry_redis_tools.clients import RedisCluster, StrictRedis
 from sentry_redis_tools.commands import (
+    CommandInfo,
     key_positions,
     lookup_command,
     normalize_args,
@@ -45,9 +57,13 @@ except ImportError:
     from rediscluster.exceptions import RedisClusterException
 
 __all__ = [
+    "QueuedCommand",
     "RedisClient",
+    "RedisClientPipeline",
     "RedisClusterClient",
+    "RedisClusterClientPipeline",
     "StrictRedisClient",
+    "StrictRedisClientPipeline",
     "get_client",
 ]
 
@@ -68,6 +84,11 @@ _REDIS_PY_CLUSTER_BASE_ARGS: Mapping[str, Any] = {
 _REDIS_PY_CLUSTER: bool = RedisCluster.__module__.startswith("rediscluster")
 
 _NOT_IMPLEMENTED = "{} is not supported yet: see INFRENG-1084"
+
+if _REDIS_PY_CLUSTER:
+    from rediscluster.pipeline import ClusterPipeline
+else:
+    from redis.cluster import ClusterPipeline
 
 
 class _Backing:
@@ -98,10 +119,14 @@ _OWN_ATTRIBUTES: frozenset[str] = frozenset(["use_case", "cluster_name", "_backi
 class RedisClient:
     """
     A Redis client for one use case
+
+    # TODO: with redis-py 4+ only (no redis-py-cluster), take the command methods
+    # from the `redis.commands` mixins and remove the `__getattr__` forwarding.
     """
 
     use_case: str
     cluster_name: str
+    _pipeline_class: type[RedisClientPipeline]
 
     def __init__(
         self,
@@ -138,30 +163,55 @@ class RedisClient:
 
     def close(self) -> None:
         """
-        Do nothing - backing client is shared by the use cases of its
-        cluster, so one use case does not close it.
+        Do nothing because backing client is shared, a single use case
+        should not close it
         """
 
     def execute_command(self, *args: Any, **kwargs: Any) -> Any:
         """
         Check the command and send it to the backing client.
         """
-        lookup_command(args)
-        return self._backing.get().execute_command(*args, **kwargs)
+        entry, args = self._prepare(args)
+        reply = self._backing.get().execute_command(*args, **kwargs)
+        return self._strip_reply(entry, reply)
 
-    # Helpers that send commands outside of `execute_command` in redis-py
+    def _prepare(self, args: Sequence[Any]) -> tuple[CommandInfo, tuple[Any, ...]]:
+        """
+        Check the command and return its table entry and the arguments to send
+        """
+        return lookup_command(args), tuple(args)
 
-    def pipeline(self, *args: Any, **kwargs: Any) -> NoReturn:
-        raise NotImplementedError(_NOT_IMPLEMENTED.format("pipeline"))
+    def _strip_reply(self, entry: CommandInfo, reply: Any) -> Any:
+        """
+        The reply as the caller sees it
+        """
+        return reply
 
-    def transaction(self, *args: Any, **kwargs: Any) -> NoReturn:
-        raise NotImplementedError(_NOT_IMPLEMENTED.format("transaction"))
+    def pipeline(
+        self, transaction: Optional[bool] = True, shard_hint: Any = None
+    ) -> RedisClientPipeline:
+        """
+        A pipeline that queues commands until executed
+        """
+        pipe = self._backing.get().pipeline(transaction, shard_hint)
+        return self._pipeline_class._adopt(pipe, self, bool(transaction))
 
-    def lock(self, *args: Any, **kwargs: Any) -> NoReturn:
-        raise NotImplementedError(_NOT_IMPLEMENTED.format("lock"))
+    def _send_pipeline(
+        self,
+        commands: Sequence[QueuedCommand],
+        transaction: bool,
+        send: Callable[[], list[Any]],
+    ) -> list[Any]:
+        """
+        Hook called when a pipeline is executed
+        """
+        return send()
 
     def register_script(self, *args: Any, **kwargs: Any) -> NoReturn:
         raise NotImplementedError(_NOT_IMPLEMENTED.format("register_script"))
+
+    def lock(self, *args: Any, **kwargs: Any) -> NoReturn:
+        raise NotImplementedError(_NOT_IMPLEMENTED.format("lock"))
 
     def pubsub(self, *args: Any, **kwargs: Any) -> NoReturn:
         raise UnsupportedCommandError("pubsub is not supported")
@@ -173,10 +223,193 @@ class RedisClient:
         raise UnsupportedCommandError("client is not supported")
 
 
+class QueuedCommand(NamedTuple):
+    """
+    One command in the queue of a `RedisClientPipeline`.
+
+    `info` is its command table entry, `args` the arguments as the caller
+    gave them, and `sent_args` the arguments sent to the server, with the
+    `key_prefix`.
+    """
+
+    info: CommandInfo
+    args: tuple[Any, ...]
+    sent_args: tuple[Any, ...]
+
+
+class RedisClientPipeline:
+    """
+    A pipeline of a `RedisClient`. Get it from `RedisClient.pipeline`.
+
+    Some jankiness here: the object is the pipeline that the backing client returns,
+    with its class changed to a subclass of its own class. Need this because the individual
+    commands save state on their "self", so they have to run on the object holding the queue
+    and the connection. We can't use a separate wrapper because it doesn't hold that stuff,
+    hence the class swap.
+
+    # TODO: with redis-py 4+ only (no redis-py-cluster), make the pipelines real
+    # subclasses built with their own constructor, and remove `_adopt`.
+
+    The effect is that the redis-py state and command methods stay as they are,
+    and only the methods below change.
+    """
+
+    # pipeline class returned by the backing client
+    _backing_class: type[Any]
+
+    _use_case_client: RedisClient
+    _use_case_transaction: bool
+    _use_case_queue: list[QueuedCommand]
+
+    if TYPE_CHECKING:
+
+        def __getattr__(self, name: str) -> Any: ...
+        def __len__(self) -> int: ...
+        def __enter__(self) -> RedisClientPipeline: ...
+        def __exit__(self, *args: Any) -> None: ...
+
+    @classmethod
+    def _adopt(
+        cls, pipe: Any, client: RedisClient, transaction: bool
+    ) -> RedisClientPipeline:
+        """
+        Turn the backing client's pipeline into the pipeline of `client`.
+
+        The redis-py constructors differ between versions, so we let the
+        backing client build the pipeline and then change its class.
+        """
+        if type(pipe) is not cls._backing_class:
+            raise TypeError(
+                f"the backing client returned a {type(pipe).__name__}, "
+                f"expected a {cls._backing_class.__name__}"
+            )
+        # Set the fields before the class changes
+        pipe._use_case_client = client
+        pipe._use_case_transaction = transaction
+        pipe._use_case_queue = []
+        pipe.__class__ = cls
+        result: RedisClientPipeline = pipe
+        return result
+
+    def execute_command(self, *args: Any, **kwargs: Any) -> Any:
+        """
+        Check the command, add the key prefix, and queue the command.
+
+        """
+        client = self._use_case_client
+        info, sent_args = client._prepare(args)
+        result = super().execute_command(*sent_args, **kwargs)  # type: ignore[misc]
+        if result is self:
+            self._use_case_queue.append(QueuedCommand(info, tuple(args), sent_args))
+            return self
+        return client._strip_reply(info, result)
+
+    def execute(self, raise_on_error: bool = True) -> list[Any]:
+        """
+        Send the queue and return the replies, in queue order. With
+        `raise_on_error=False`, a failed command gives its exception as its
+        reply.
+        """
+        queue = self._use_case_queue
+        self._use_case_queue = []
+        transaction = self._use_case_transaction or bool(
+            getattr(self, "explicit_transaction", False)
+        )
+
+        def send() -> list[Any]:
+            return list(super(RedisClientPipeline, self).execute(raise_on_error))  # type: ignore[misc]
+
+        client = self._use_case_client
+        replies = client._send_pipeline(tuple(queue), transaction, send)
+        return [
+            (
+                client._strip_reply(queue[index].info, reply)
+                if index < len(queue) and not isinstance(reply, Exception)
+                else reply
+            )
+            for index, reply in enumerate(replies)
+        ]
+
+    def reset(self) -> None:
+        """
+        Drop the queue and the `WATCH` state
+        """
+        self._use_case_queue = []
+        super().reset()  # type: ignore[misc]
+
+    def close(self) -> None:
+        """
+        The same as `reset`. The connection pool is shared, so it stays open
+        """
+        self.reset()
+
+    # Helpers that would send commands outside of `execute_command`.
+
+    def pipeline(self, *args: Any, **kwargs: Any) -> NoReturn:
+        raise UnsupportedCommandError("pipeline is not supported in a pipeline")
+
+    def pubsub(self, *args: Any, **kwargs: Any) -> NoReturn:
+        raise UnsupportedCommandError("pubsub is not supported")
+
+    def monitor(self, *args: Any, **kwargs: Any) -> NoReturn:
+        raise UnsupportedCommandError("monitor is not supported")
+
+    def client(self, *args: Any, **kwargs: Any) -> NoReturn:
+        raise UnsupportedCommandError("client is not supported")
+
+
+class StrictRedisClientPipeline(RedisClientPipeline, Pipeline):  # type: ignore
+    """
+    The pipeline of a `StrictRedisClient`. The command methods are the ones
+    of `redis.client.Pipeline`, so `watch`, `multi`, `unwatch` and `discard`
+    work as there, and redis-py `Script` objects can run in it.
+    """
+
+    _backing_class = Pipeline
+
+
+class RedisClusterClientPipeline(RedisClientPipeline, ClusterPipeline):  # type: ignore
+    """
+    The pipeline of a `RedisClusterClient`. The command methods are the ones
+    of the cluster pipeline class (redis-py-cluster 2.x on redis-py 3.x,
+    `redis.cluster.ClusterPipeline` on 4.x), so the commands that it blocks
+    (`mget`, `mset`, `pfcount`, `evalsha`, `keys`, ...) stay blocked, and
+    `delete` and `unlink` take one key.
+
+    There are no transactions: `watch`, `multi`, `unwatch` and `transaction`
+    raise `UnsupportedCommandError`.
+    """
+
+    _backing_class = ClusterPipeline
+
+    def watch(self, *names: Any) -> NoReturn:
+        raise UnsupportedCommandError("watch is not supported on a cluster")
+
+    def multi(self) -> NoReturn:
+        raise UnsupportedCommandError("multi is not supported on a cluster")
+
+    def unwatch(self) -> NoReturn:
+        raise UnsupportedCommandError("unwatch is not supported on a cluster")
+
+    def transaction(self, *args: Any, **kwargs: Any) -> NoReturn:
+        raise UnsupportedCommandError("transaction is not supported in a pipeline")
+
+    def touch(self, *names: Any) -> RedisClientPipeline:
+        # redis-py 4.x splits `TOUCH` by slot with a pipeline of its own.
+        result: RedisClientPipeline = self.execute_command("TOUCH", *names)
+        return result
+
+    def scan_iter(self, *args: Any, **kwargs: Any) -> NoReturn:
+        # redis-py-cluster 2.x sends `SCAN` to the nodes at once.
+        raise UnsupportedCommandError("scan_iter is not supported in a pipeline")
+
+
 class StrictRedisClient(RedisClient, StrictRedis):  # type: ignore
     """
     The use case client for a `single` cluster.
     """
+
+    _pipeline_class = StrictRedisClientPipeline
 
 
 class RedisClusterClient(RedisClient, RedisCluster):  # type: ignore
@@ -187,17 +420,46 @@ class RedisClusterClient(RedisClient, RedisCluster):  # type: ignore
     - redis-py 4.x: keys in different slots raise `RedisClusterException`
     - redis-py 3.x: redis-py-cluster 2.x runs most of them as single-key
       commands, so keys in different slots work without atomicity
+
+    No transactions: `pipeline(transaction=True)`, `pipeline(shard_hint=...)`
+    and `transaction()` raise `UnsupportedCommandError`
     """
+
+    _pipeline_class = RedisClusterClientPipeline
 
     # redis-py-cluster's `pfcount` calls `super(self.__class__, self)`, which
     # loops forever in a subclass. On 4.x this is the same method.
     pfcount = StrictRedis.pfcount
+
+    def pipeline(
+        self, transaction: Optional[bool] = None, shard_hint: Any = None
+    ) -> RedisClientPipeline:
+        if transaction:
+            raise UnsupportedCommandError("transactions are not supported on a cluster")
+        if shard_hint:
+            raise UnsupportedCommandError("shard_hint is not supported on a cluster")
+        return super().pipeline(None, None)
+
+    def transaction(self, *args: Any, **kwargs: Any) -> NoReturn:
+        raise UnsupportedCommandError("transactions are not supported on a cluster")
 
     def execute_command(self, *args: Any, **kwargs: Any) -> Any:
         """
         Check the command and send it to the backing client
         """
         entry = lookup_command(args)
+        self._check_slots(entry, args)
+        return self._backing.get().execute_command(*args, **kwargs)
+
+    def _prepare(self, args: Sequence[Any]) -> tuple[CommandInfo, tuple[Any, ...]]:
+        entry = lookup_command(args)
+        self._check_slots(entry, args)
+        return entry, tuple(args)
+
+    def _check_slots(self, entry: CommandInfo, args: Sequence[Any]) -> None:
+        """
+        Raise if the keys of the command are in different slots
+        """
         positions = key_positions(entry, args)
         if len(positions) > 1:
             words = normalize_args(args)
@@ -205,7 +467,6 @@ class RedisClusterClient(RedisClient, RedisCluster):  # type: ignore
                 raise RedisClusterException(
                     f"{entry.name} - all keys must map to the same key slot"
                 )
-        return self._backing.get().execute_command(*args, **kwargs)
 
     def _slot(self, key: Any) -> int:
         backing = self._backing.get()
