@@ -10,9 +10,7 @@ Each command through this client basically does the same thing:
 1. Look up the command in the command table
 2. Send the command to the backing client
 
-`pipeline()` returns a `RedisClientPipeline`. Each queued command goes
-through the same check as a single command, and `execute()` gives the whole
-queue to `RedisClient._send_pipeline`.
+For pipelines, queued commands go through the same checks as single commands.
 """
 
 from __future__ import annotations
@@ -120,14 +118,10 @@ _OWN_ATTRIBUTES: frozenset[str] = frozenset(["use_case", "cluster_name", "_backi
 class RedisClient:
     """
     A Redis client for one use case
-
-    `pipeline` returns a `RedisClientPipeline`. `pubsub`, `monitor` and
-    `client` raise `UnsupportedCommandError`.
     """
 
     use_case: str
     cluster_name: str
-    # The pipeline class of the kind.
     _pipeline_class: type[RedisClientPipeline]
 
     def __init__(
@@ -165,8 +159,8 @@ class RedisClient:
 
     def close(self) -> None:
         """
-        Do nothing - backing client is shared by the use cases of its
-        cluster, so one use case does not close it.
+        Do nothing because backing client is shared, a single use case
+        should not close it
         """
 
     def execute_command(self, *args: Any, **kwargs: Any) -> Any:
@@ -179,27 +173,21 @@ class RedisClient:
 
     def _prepare(self, args: Sequence[Any]) -> tuple[CommandInfo, tuple[Any, ...]]:
         """
-        Check the command and return its table entry and the arguments to
-        send. `PrefixedRedisClusterClient` adds its key prefix here.
+        Check the command and return its table entry and the arguments to send
         """
         return lookup_command(args), tuple(args)
 
     def _strip_reply(self, entry: CommandInfo, reply: Any) -> Any:
         """
-        The reply as the caller sees it. `PrefixedRedisClusterClient`
-        removes its key prefix here.
+        The reply as the caller sees it
         """
         return reply
-
-    # Pipelines, scripts and locks.
 
     def pipeline(
         self, transaction: Optional[bool] = True, shard_hint: Any = None
     ) -> RedisClientPipeline:
         """
-        A pipeline that queues commands until `execute()`. Each queued
-        command goes through the same check and `key_prefix` as a single
-        command. No connection opens before the first queued command.
+        A pipeline that queues commands until executed
         """
         return self._pipeline_class(self, transaction, shard_hint)
 
@@ -210,16 +198,7 @@ class RedisClient:
         send: Callable[[], list[Any]],
     ) -> list[Any]:
         """
-        The hook that `RedisClientPipeline.execute` calls with the whole
-        queue. Checks and metrics that need every command of one `execute()`
-        (INFRENG-899, INFRENG-900) go here.
-
-        `commands` holds the queued commands in order. `transaction` is True
-        when the queue runs in `MULTI` / `EXEC`. `send` sends the queue to the
-        server and returns the replies, one per command, before the key
-        prefix is removed.
-
-        The default calls `send` and returns its result.
+        Hook called when a pipeline is executed
         """
         return send()
 
