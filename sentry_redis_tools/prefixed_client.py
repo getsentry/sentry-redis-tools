@@ -61,14 +61,6 @@ class PrefixedRedisClusterClient(_redis_client.RedisClusterClient):
             f"cluster_name={self.cluster_name!r} key_prefix={self.key_prefix!r}>"
         )
 
-    def execute_command(self, *args: Any, **kwargs: Any) -> Any:
-        """
-        Add the key prefix, send the command, and remove the key prefix from the reply
-        """
-        entry, args = self._prepare(args)
-        reply = super().execute_command(*args, **kwargs)
-        return self._strip_reply(entry, reply)
-
     def _prepare(self, args: Sequence[Any]) -> tuple[CommandInfo, tuple[Any, ...]]:
         """
         Check the command and add the key prefix to its keys. Pipelines

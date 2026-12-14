@@ -445,14 +445,6 @@ class RedisClusterClient(RedisClient, RedisCluster):  # type: ignore
     def transaction(self, *args: Any, **kwargs: Any) -> NoReturn:
         raise UnsupportedCommandError("transactions are not supported on a cluster")
 
-    def execute_command(self, *args: Any, **kwargs: Any) -> Any:
-        """
-        Check the command and send it to the backing client
-        """
-        entry = lookup_command(args)
-        self._check_slots(entry, args)
-        return self._backing.get().execute_command(*args, **kwargs)
-
     def _prepare(self, args: Sequence[Any]) -> tuple[CommandInfo, tuple[Any, ...]]:
         entry = lookup_command(args)
         self._check_slots(entry, args)
