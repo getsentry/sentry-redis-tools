@@ -1256,6 +1256,20 @@ def test_metrics_of_one_pipeline(
     ]
 
 
+def test_pipeline_counts_each_command_name_once(
+    recorded: tuple[str, RedisClient], metrics: RecordingMetrics
+) -> None:
+    kind, c = recorded
+    pipe = c.pipeline(transaction=False)
+    pipe.set("a", "1").get("a").set("b", "2").set("c", "3")
+    assert pipe.execute() == [True, "1", True, True]
+    counts = [call for call in metrics.calls if call.type == "increment"]
+    assert [(call.name, call.value, call.tags) for call in counts] == [
+        ("redis.client.command", 3, _command(kind, "SET", pipeline=True)[2]),
+        ("redis.client.command", 1, _command(kind, "GET", pipeline=True)[2]),
+    ]
+
+
 def test_metrics_of_a_reset_pipeline(
     recorded: tuple[str, RedisClient], metrics: RecordingMetrics
 ) -> None:

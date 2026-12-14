@@ -19,6 +19,7 @@ import functools
 import hashlib
 import threading
 import time
+from collections import Counter
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -285,10 +286,13 @@ class RedisClient:
         if metrics is None:
             return send()
         unit = "MULTI" if transaction else _PIPELINE_COMMAND
-        for command in commands:
+        # one call per command name; helps with pipelines with tons of commands in them
+        counts = Counter(command.entry.name for command in commands)
+        for name, count in counts.items():
             metrics.increment(
                 "redis.client.command",
-                tags=self._command_tags(command.entry.name, pipeline=True),
+                count,
+                tags=self._command_tags(name, pipeline=True),
             )
         start = time.monotonic()
         try:
