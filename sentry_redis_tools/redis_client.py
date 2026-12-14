@@ -325,11 +325,11 @@ class RedisClientPipeline:
         )
         return [
             (
-                client._strip_reply(queue[index].info, reply)
-                if index < len(queue) and not isinstance(reply, Exception)
-                else reply
+                reply
+                if isinstance(reply, Exception)
+                else client._strip_reply(command.info, reply)
             )
-            for index, reply in enumerate(replies)
+            for command, reply in zip(queue, replies, strict=True)
         ]
 
     def reset(self) -> None:
