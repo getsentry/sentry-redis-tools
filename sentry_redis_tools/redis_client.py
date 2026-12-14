@@ -15,8 +15,7 @@ For pipelines, queued commands go through the same checks as single commands.
 With a metrics backend in `set_config`, each command sent records
 `redis.client.command` and `redis.client.duration`, tagged by use case,
 cluster, kind and command. Errors from the backing client record
-`redis.client.error`. On the single kind, a command or transaction whose keys
-are in more than one hash slot records `redis.client.crossslot`.
+`redis.client.error`.
 """
 
 from __future__ import annotations
@@ -47,7 +46,6 @@ from sentry_redis_tools.clients import RedisCluster, StrictRedis
 from sentry_redis_tools.commands import (
     CommandInfo,
     key_positions,
-    key_slot,
     lookup_command,
     normalize_args,
 )
@@ -214,9 +212,9 @@ class RedisClient:
         try:
             reply = self._backing.get().execute_command(*args, **kwargs)
         except Exception as e:
-            self._record_command(metrics, entry, args, time.monotonic() - start, e)
+            self._record_command(metrics, entry.name, time.monotonic() - start, e)
             raise
-        self._record_command(metrics, entry, args, time.monotonic() - start, None)
+        self._record_command(metrics, entry.name, time.monotonic() - start, None)
         return reply
 
     # Metrics.
@@ -224,21 +222,16 @@ class RedisClient:
     def _record_command(
         self,
         metrics: Metrics,
-        entry: CommandInfo,
-        args: Sequence[Any],
+        name: str,
         duration: float,
         error: Optional[Exception],
     ) -> None:
         """
-        Record one command that was sent at once, not in a pipeline queue.
-        `args` are the arguments as the caller gave them.
+        Record one command that was sent at once, not in a pipeline queue
         """
-        name = entry.name
         metrics.increment(
             "redis.client.command", tags=self._command_tags(name, pipeline=False)
         )
-        if self._kind == "single":
-            self._record_crossslot(metrics, name, [(entry, args)])
         if error is not None:
             self._record_error(metrics, name, error)
         metrics.timing("redis.client.duration", duration, tags=self._unit_tags(name))
@@ -267,33 +260,6 @@ class RedisClient:
                 "error": type(error).__name__,
             },
         )
-
-    def _record_crossslot(
-        self,
-        metrics: Metrics,
-        command: str,
-        calls: Iterable[tuple[CommandInfo, Sequence[Any]]],
-    ) -> None:
-        """
-        Count one `redis.client.crossslot` when the keys of `calls` together
-        are in more than one hash slot.
-        """
-        slots: set[int] = set()
-        for entry, args in calls:
-            positions = key_positions(entry, args)
-            if not positions:
-                continue
-            words = normalize_args(args)
-            slots.update(key_slot(words[i]) for i in positions)
-        if len(slots) > 1:
-            metrics.increment(
-                "redis.client.crossslot",
-                tags={
-                    "use_case": self.use_case,
-                    "cluster": self.cluster_name,
-                    "command": command,
-                },
-            )
 
     def _prepare(self, args: Sequence[Any]) -> tuple[CommandInfo, tuple[Any, ...]]:
         """
@@ -335,18 +301,6 @@ class RedisClient:
                 "redis.client.command",
                 tags=self._command_tags(command.entry.name, pipeline=True),
             )
-        if self._kind == "single":
-            if transaction:
-                # All keys of a transaction must be in one slot on a cluster.
-                self._record_crossslot(
-                    metrics, unit, [(c.entry, c.args) for c in commands]
-                )
-            else:
-                # Each command of a pipeline goes to the node of its own keys.
-                for command in commands:
-                    self._record_crossslot(
-                        metrics, command.entry.name, [(command.entry, command.args)]
-                    )
         start = time.monotonic()
         try:
             replies = send()
@@ -481,15 +435,13 @@ class RedisClientPipeline:
             result = super().execute_command(*sent_args, **kwargs)  # type: ignore[misc]
         except Exception as e:
             if metrics is not None:
-                client._record_command(
-                    metrics, entry, args, time.monotonic() - start, e
-                )
+                client._record_command(metrics, entry.name, time.monotonic() - start, e)
             raise
         if result is self:
             self._use_case_queue.append(QueuedCommand(entry, tuple(args), sent_args))
             return self
         if metrics is not None:
-            client._record_command(metrics, entry, args, time.monotonic() - start, None)
+            client._record_command(metrics, entry.name, time.monotonic() - start, None)
         return client._strip_reply(entry, result)
 
     def _send_queue(self, raise_on_error: bool) -> list[Any]:

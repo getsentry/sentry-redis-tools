@@ -1224,15 +1224,6 @@ def _error(command: str, error: str) -> tuple[str, str, dict[str, str]]:
     return ("increment", "redis.client.error", tags)
 
 
-def _crossslot(command: str) -> tuple[str, str, dict[str, str]]:
-    tags = {"use_case": "uc", "cluster": METRICS_CLUSTER, "command": command}
-    return ("increment", "redis.client.crossslot", tags)
-
-
-def _crossslot_count(metrics: RecordingMetrics) -> int:
-    return sum(call.name == "redis.client.crossslot" for call in metrics.calls)
-
-
 def test_metrics_of_one_command(
     recorded: tuple[str, RedisClient], metrics: RecordingMetrics
 ) -> None:
@@ -1413,7 +1404,6 @@ def test_metrics_of_commands_sent_at_once_after_watch(
         _command("single", "GET"),
         _duration("single", "GET"),
         _command("single", "MGET"),
-        _crossslot("MGET"),
         _duration("single", "MGET"),
         _command("single", "SET", pipeline=True),
         _duration("single", "MULTI"),
@@ -1431,66 +1421,7 @@ def test_metrics_skip_refused_commands(
     assert metrics.calls == []
 
 
-# Each call runs one command, or one pipeline, on the single kind.
-CROSSSLOT_CALLS: dict[str, tuple[Callable[[RedisClient], Any], int, str]] = {
-    "mget-tag": (lambda c: c.mget("{a}x", "{a}y"), 0, "MGET"),
-    "mget": (lambda c: c.mget("a", "b"), 1, "MGET"),
-    "pipeline-mget-tag": (
-        lambda c: c.pipeline(transaction=False).mget("{a}x", "{a}y").execute(),
-        0,
-        "MGET",
-    ),
-    "pipeline-mget": (
-        lambda c: c.pipeline(transaction=False).mget("a", "b").execute(),
-        1,
-        "MGET",
-    ),
-    "transaction-mget-tag": (
-        lambda c: c.pipeline(transaction=True).mget("{a}x", "{a}y").execute(),
-        0,
-        "MULTI",
-    ),
-    "transaction-mget": (
-        lambda c: c.pipeline(transaction=True).mget("a", "b").execute(),
-        1,
-        "MULTI",
-    ),
-    "transaction-gets": (
-        lambda c: c.pipeline(transaction=True).get("a").get("b").execute(),
-        1,
-        "MULTI",
-    ),
-    "transaction-gets-tag": (
-        lambda c: c.pipeline(transaction=True).get("{a}x").get("{a}y").execute(),
-        0,
-        "MULTI",
-    ),
-    "pipeline-gets": (
-        lambda c: c.pipeline(transaction=False).get("a").get("b").execute(),
-        0,
-        "GET",
-    ),
-    "eval": (lambda c: c.eval("return 1", 2, "a", "b"), 1, "EVAL"),
-    "eval-tag": (lambda c: c.eval("return 1", 2, "{a}x", "{a}y"), 0, "EVAL"),
-}
-
-
-@pytest.mark.parametrize(
-    "call,count,command", CROSSSLOT_CALLS.values(), ids=CROSSSLOT_CALLS.keys()
-)
-def test_crossslot_on_single(
-    recorded_single: RedisClient,
-    metrics: RecordingMetrics,
-    call: Callable[[RedisClient], Any],
-    count: int,
-    command: str,
-) -> None:
-    call(recorded_single)
-    crossslot = [c for c in _calls(metrics) if c[1] == "redis.client.crossslot"]
-    assert crossslot == [_crossslot(command)] * count
-
-
-def test_crossslot_of_a_registered_script(
+def test_metrics_of_a_registered_script(
     recorded_single: RedisClient, metrics: RecordingMetrics
 ) -> None:
     script = recorded_single.register_script("return 1")
@@ -1499,34 +1430,17 @@ def test_crossslot_of_a_registered_script(
     # `EVALSHA` fails with `NOSCRIPT`, then `EVAL` runs.
     assert _calls(metrics) == [
         _command("single", "EVALSHA"),
-        _crossslot("EVALSHA"),
         _error("EVALSHA", NoScriptError.__name__),
         _duration("single", "EVALSHA"),
         _command("single", "EVAL"),
-        _crossslot("EVAL"),
         _duration("single", "EVAL"),
     ]
     metrics.calls.clear()
     assert script(keys=["a", "b"]) == 1
     assert _calls(metrics) == [
         _command("single", "EVALSHA"),
-        _crossslot("EVALSHA"),
         _duration("single", "EVALSHA"),
     ]
-
-
-def test_no_crossslot_on_cluster(metrics: RecordingMetrics) -> None:
-    c = _recorded("cluster", metrics)
-    pipe = c.pipeline(transaction=False)
-    pipe.get("a").get("b")
-    pipe.execute()
-    assert c.mget_nonatomic(["a", "b", "c"]) == [None, None, None]
-    assert c.exists("a", "b") == 0
-    lock = c.lock("lk", timeout=10)
-    assert lock.acquire(blocking=False)
-    lock.release()
-    assert len(metrics.calls) > 0
-    assert _crossslot_count(metrics) == 0
 
 
 def test_cluster_split_helpers_count_each_command(
