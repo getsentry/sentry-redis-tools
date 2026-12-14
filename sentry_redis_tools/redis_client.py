@@ -304,6 +304,9 @@ class RedisClientPipeline:
             return self
         return client._strip_reply(info, result)
 
+    def _send_queue(self, raise_on_error: bool) -> list[Any]:
+        return list(super().execute(raise_on_error))  # type: ignore[misc]
+
     def execute(self, raise_on_error: bool = True) -> list[Any]:
         """
         Send the queue and return the replies, in queue order. With
@@ -316,11 +319,10 @@ class RedisClientPipeline:
             getattr(self, "explicit_transaction", False)
         )
 
-        def send() -> list[Any]:
-            return list(super(RedisClientPipeline, self).execute(raise_on_error))  # type: ignore[misc]
-
         client = self._use_case_client
-        replies = client._send_pipeline(tuple(queue), transaction, send)
+        replies = client._send_pipeline(
+            tuple(queue), transaction, lambda: self._send_queue(raise_on_error)
+        )
         return [
             (
                 client._strip_reply(queue[index].info, reply)
