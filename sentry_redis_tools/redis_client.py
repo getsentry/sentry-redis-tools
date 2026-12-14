@@ -15,6 +15,7 @@ For pipelines, queued commands go through the same checks as single commands.
 
 from __future__ import annotations
 
+import functools
 import hashlib
 import threading
 from typing import (
@@ -229,7 +230,7 @@ class RedisClient:
         """
         A redis-py lock on the key `name`
         """
-        lock_class = _client_lock_class(lock_class or Lock)
+        lock_class = _client_lock_class(lock_class or Lock)  # type: ignore[arg-type]
         return lock_class(self, name, timeout=timeout, sleep=sleep, **kwargs)
 
     def pubsub(self, *args: Any, **kwargs: Any) -> NoReturn:
@@ -432,7 +433,7 @@ class RedisClientScript:
     def __init__(self, registered_client: RedisClient, script: Union[str, bytes]):
         self.registered_client = registered_client
         self.script = script
-        body = script.encode("utf-8") if isinstance(script, str) else bytes(script)
+        body = script.encode("utf-8") if isinstance(script, str) else script
         self.sha = hashlib.sha1(body).hexdigest()
 
     def __repr__(self) -> str:
@@ -462,10 +463,7 @@ class RedisClientScript:
             return client.execute_command("EVAL", self.script, len(keys), *values)
 
 
-_client_lock_classes_lock = threading.Lock()
-_client_lock_classes: dict[type[Any], type[Any]] = {}
-
-
+@functools.cache
 def _client_lock_class(lock_class: type[Any]) -> type[Any]:
     """
     A subclass of `lock_class` with its own Lua scripts.
@@ -474,14 +472,11 @@ def _client_lock_class(lock_class: type[Any]) -> type[Any]:
     a lock is made, so a `RedisClientScript` saved on a class that
     plain redis-py clients also use breaks their locks.
     """
-    with _client_lock_classes_lock:
-        if lock_class not in _client_lock_classes:
-            _client_lock_classes[lock_class] = type(
-                f"_Client{lock_class.__name__}",
-                (lock_class,),
-                {"lua_release": None, "lua_extend": None, "lua_reacquire": None},
-            )
-        return _client_lock_classes[lock_class]
+    return type(
+        f"_Client{lock_class.__name__}",
+        (lock_class,),
+        {"lua_release": None, "lua_extend": None, "lua_reacquire": None},
+    )
 
 
 class StrictRedisClient(RedisClient, StrictRedis):  # type: ignore
