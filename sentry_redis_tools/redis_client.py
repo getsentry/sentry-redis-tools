@@ -11,11 +11,6 @@ Each command through this client basically does the same thing:
 2. Send the command to the backing client
 
 For pipelines, queued commands go through the same checks as single commands.
-
-With a metrics backend in `set_config`, each command sent records
-`redis.client.command` and `redis.client.duration`, tagged by use case,
-cluster, kind and command. Errors from the backing client record
-`redis.client.error`.
 """
 
 from __future__ import annotations
@@ -129,8 +124,7 @@ _OWN_ATTRIBUTES: frozenset[str] = frozenset(
     ["use_case", "cluster_name", "_backing", "_metrics"]
 )
 
-# The `command` tag of a pipeline `execute()` that is not a transaction. A
-# transaction uses `MULTI`.
+# Tag for metrics associated with a pipeline
 _PIPELINE_COMMAND = "PIPELINE"
 
 
