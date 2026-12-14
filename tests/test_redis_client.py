@@ -8,6 +8,7 @@ from unittest import mock
 
 import pytest
 import redis
+from redis.exceptions import ConnectionError as RedisConnectionError
 from redis.exceptions import ResponseError, WatchError
 
 from sentry_redis_tools import (
@@ -802,6 +803,35 @@ def test_transaction_helper_retries(single: RedisClient) -> None:
     assert single.transaction(incr, "k", value_from_callable=True) == 11
     assert calls == [0, 10]
     assert single.get("k") == "11"
+
+
+def test_pipeline_keeps_the_queue_when_the_hook_raises(
+    kind_case: tuple[str, RedisClient],
+) -> None:
+    _, c = kind_case
+    pipe = c.pipeline(transaction=False)
+    pipe.set("a", "1")
+    with mock.patch.object(type(c), "_send_pipeline", side_effect=ValueError) as hook:
+        for _ in range(2):
+            with pytest.raises(ValueError):
+                pipe.execute()
+    # The hook sees the command again, so a refused command stays refused.
+    for call in hook.call_args_list:
+        assert [command.info.name for command in call.args[0]] == ["SET"]
+    assert pipe.execute() == [True]
+    assert len(pipe) == 0
+
+
+def test_pipeline_can_retry_when_it_gets_no_connection(single: RedisClient) -> None:
+    pipe = single.pipeline()
+    pipe.set("a", "1")
+    with mock.patch.object(
+        pipe.connection_pool, "get_connection", side_effect=RedisConnectionError
+    ):
+        with pytest.raises(RedisConnectionError):
+            pipe.execute()
+    assert pipe.execute() == [True]
+    assert single.get("a") == "1"
 
 
 def test_pipeline_hook_sees_the_queue() -> None:

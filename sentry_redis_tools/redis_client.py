@@ -314,7 +314,6 @@ class RedisClientPipeline:
         reply.
         """
         queue = self._use_case_queue
-        self._use_case_queue = []
         transaction = self._use_case_transaction or bool(
             getattr(self, "explicit_transaction", False)
         )
