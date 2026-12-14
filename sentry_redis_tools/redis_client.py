@@ -227,12 +227,12 @@ class QueuedCommand(NamedTuple):
     """
     One command in the queue of a `RedisClientPipeline`.
 
-    `info` is its command table entry, `args` the arguments as the caller
+    `entry` is its command table entry, `args` the arguments as the caller
     gave them, and `sent_args` the arguments sent to the server, with the
     `key_prefix`.
     """
 
-    info: CommandInfo
+    entry: CommandInfo
     args: tuple[Any, ...]
     sent_args: tuple[Any, ...]
 
@@ -297,12 +297,12 @@ class RedisClientPipeline:
 
         """
         client = self._use_case_client
-        info, sent_args = client._prepare(args)
+        entry, sent_args = client._prepare(args)
         result = super().execute_command(*sent_args, **kwargs)  # type: ignore[misc]
         if result is self:
-            self._use_case_queue.append(QueuedCommand(info, tuple(args), sent_args))
+            self._use_case_queue.append(QueuedCommand(entry, tuple(args), sent_args))
             return self
-        return client._strip_reply(info, result)
+        return client._strip_reply(entry, result)
 
     def _send_queue(self, raise_on_error: bool) -> list[Any]:
         return list(super().execute(raise_on_error))  # type: ignore[misc]
@@ -326,7 +326,7 @@ class RedisClientPipeline:
             (
                 reply
                 if isinstance(reply, Exception)
-                else client._strip_reply(command.info, reply)
+                else client._strip_reply(command.entry, reply)
             )
             for command, reply in zip(queue, replies, strict=True)
         ]

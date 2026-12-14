@@ -817,7 +817,7 @@ def test_pipeline_keeps_the_queue_when_the_hook_raises(
                 pipe.execute()
     # The hook sees the command again, so a refused command stays refused.
     for call in hook.call_args_list:
-        assert [command.info.name for command in call.args[0]] == ["SET"]
+        assert [command.entry.name for command in call.args[0]] == ["SET"]
     assert pipe.execute() == [True]
     assert len(pipe) == 0
 
@@ -856,7 +856,7 @@ def test_pipeline_hook_sees_the_queue() -> None:
     pipe.rpush("{q}1", "x").blpop(["{q}1"], timeout=1)
     assert pipe.execute() == [True, 1, ("{q}1", "x")]
     [(commands, transaction, replies)] = seen
-    assert [command.info.name for command in commands] == ["SET", "RPUSH", "BLPOP"]
+    assert [command.entry.name for command in commands] == ["SET", "RPUSH", "BLPOP"]
     assert [command.args for command in commands] == [
         ("SET", "a", "v"),
         ("RPUSH", "{q}1", "x"),
