@@ -14,7 +14,12 @@ from sentry_redis_tools.commands import (
     lookup_command,
     normalize_args,
 )
-from sentry_redis_tools.redis_client import RedisClusterClient, StrictRedisClient
+from sentry_redis_tools.redis_client import (
+    RedisClusterClient,
+    RedisClusterClientPipeline,
+    StrictRedisClient,
+    StrictRedisClientPipeline,
+)
 
 # The Valkey node from `make redis-cluster`. Its version is pinned in
 # docker-compose.yml, so its `COMMAND INFO` answers do not change between runs.
@@ -385,6 +390,17 @@ HELPERS = {
     "on_connect",
     "replace_default_node",
     "set_default_node",
+    # Pipelines.
+    "annotate_exception",
+    "execute",
+    "immediate_execute_command",
+    "load_scripts",
+    "pipeline_execute_command",
+    "raise_first_error",
+    "script_load_for_pipeline",
+    "send_cluster_commands",
+    # redis-py 4.x cluster pipeline: blocks `SCRIPT`.
+    "script",
     # redis-py 4.x module accessors. Module commands are unknown to the table.
     "bf",
     "cf",
@@ -467,7 +483,14 @@ UNSUPPORTED_COMMANDS = frozenset(
     ]
 )
 
-CLIENT_CLASSES = [redis.Redis, RedisCluster, StrictRedisClient, RedisClusterClient]
+CLIENT_CLASSES = [
+    redis.Redis,
+    RedisCluster,
+    StrictRedisClient,
+    RedisClusterClient,
+    StrictRedisClientPipeline,
+    RedisClusterClientPipeline,
+]
 
 
 def _method_command(method: str) -> str:
