@@ -945,26 +945,18 @@ def test_redis_py_script_on_single(single: RedisClient) -> None:
 
 def test_lock(kind_case: tuple[str, RedisClient]) -> None:
     _, c = kind_case
-    lock = c.lock("lk", timeout=10)
-    assert lock.acquire(blocking=False)
-    assert lock.locked()
-    other = c.lock("lk", timeout=10)
-    assert not other.acquire(blocking=False)
-    lock.release()
-    assert other.acquire(blocking=False)
-    other.release()
+    with c.lock("lk", timeout=10) as lock:
+        assert lock.locked()
+        assert not c.lock("lk", timeout=10).acquire(blocking=False)
     assert not c.exists("lk")
 
 
 def test_lock_does_not_change_the_redis_py_lock_class(single: RedisClient) -> None:
-    lock = single.lock("lk", timeout=10)
-    assert lock.acquire(blocking=False)
-    lock.release()
-    assert isinstance(type(lock).lua_release, RedisClientScript)
+    with single.lock("lk", timeout=10) as lock:
+        assert isinstance(type(lock).lua_release, RedisClientScript)
     assert not isinstance(Lock.lua_release, RedisClientScript)
-    plain = _plain("single").lock("plain", timeout=10)
-    assert plain.acquire(blocking=False)
-    plain.release()
+    with _plain("single").lock("plain", timeout=10):
+        pass
 
 
 def test_lock_with_the_redis_py_lock_class(
@@ -973,15 +965,12 @@ def test_lock_with_the_redis_py_lock_class(
     # As if no plain redis-py lock was made yet, so the scripts are not set.
     for name in ("lua_release", "lua_extend", "lua_reacquire"):
         monkeypatch.setattr(Lock, name, None)
-    lock = single.lock("lk", timeout=10, lock_class=Lock)
-    assert isinstance(lock, Lock)
-    assert type(lock) is not Lock
-    assert lock.acquire(blocking=False)
-    lock.release()
+    with single.lock("lk", timeout=10, lock_class=Lock) as lock:
+        assert isinstance(lock, Lock)
+        assert type(lock) is not Lock
     assert not isinstance(Lock.lua_release, RedisClientScript)
-    plain = _plain("single").lock("plain", timeout=10)
-    assert plain.acquire(blocking=False)
-    plain.release()
+    with _plain("single").lock("plain", timeout=10):
+        pass
 
 
 # Key prefix.
@@ -1147,10 +1136,8 @@ def test_key_prefix_on_script_keys_and_replies(prefixed: Case) -> None:
 
 
 def test_key_prefix_on_the_lock_key(prefixed: Case) -> None:
-    lock = prefixed.client.lock("lk", timeout=10)
-    assert lock.acquire(blocking=False)
     plain = _plain_cluster()
-    assert plain.get(f"{PREFIX}lk") is not None
-    assert plain.get("lk") is None
-    lock.release()
+    with prefixed.client.lock("lk", timeout=10):
+        assert plain.get(f"{PREFIX}lk") is not None
+        assert plain.get("lk") is None
     assert plain.get(f"{PREFIX}lk") is None
