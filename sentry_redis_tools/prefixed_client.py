@@ -79,10 +79,7 @@ class PrefixedRedisClusterClient(_redis_client.RedisClusterClient):
         """
         The indexes of keys, grouped by the slot of the prefixed key
         """
-        groups: dict[int, list[int]] = {}
-        for index, key in enumerate(keys):
-            groups.setdefault(self._slot(self._prefix_key(key)), []).append(index)
-        return list(groups.values())
+        return super()._group_by_slot([self._prefix_key(key) for key in keys])
 
     def scan_iter(
         self,
