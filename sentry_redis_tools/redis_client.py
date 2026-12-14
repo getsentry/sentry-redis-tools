@@ -42,7 +42,7 @@ from typing import (
 )
 
 from redis.client import Pipeline, list_or_args
-from redis.exceptions import NoScriptError, ResponseError
+from redis.exceptions import NoScriptError
 from redis.lock import Lock
 
 from sentry_redis_tools import config as _config
@@ -682,9 +682,10 @@ class RedisClusterClient(RedisClient, RedisCluster):  # type: ignore
     Multi-key methods behave as the cluster class of the installed redis-py:
     - redis-py 4.x: keys in different slots raise `RedisClusterException`
     - redis-py 3.x: redis-py-cluster 2.x runs most of them as single-key
-      commands, so keys in different slots work without atomicity. The moves
-      (`rpoplpush`, `brpoplpush`, `smove`) and the set stores (`sdiffstore`,
-      `sinterstore`, `sunionstore`) are one command, and raise as on 4.x
+      commands, so keys in different slots work without atomicity. Some remove
+      data before they write it (`rpoplpush`, `brpoplpush`, `smove`,
+      `sdiffstore`, `sinterstore`, `sunionstore`, cross-slot `rename`), so
+      a write that the `enforce` policy refuses can lose data
 
     No transactions: `pipeline(transaction=True)`, `pipeline(shard_hint=...)`
     and `transaction()` raise `UnsupportedCommandError`
@@ -696,39 +697,6 @@ class RedisClusterClient(RedisClient, RedisCluster):  # type: ignore
     # redis-py-cluster's `pfcount` calls `super(self.__class__, self)`, which
     # loops forever in a subclass. On 4.x this is the same method.
     pfcount = StrictRedis.pfcount
-
-    # redis-py-cluster removes data with one command and writes it with a second
-    # one. If the TTL check refuses the second, the data is lost, so send these
-    # as one command. On 4.x these are the same methods.
-    brpoplpush = StrictRedis.brpoplpush
-    rpoplpush = StrictRedis.rpoplpush
-    sdiffstore = StrictRedis.sdiffstore
-    sinterstore = StrictRedis.sinterstore
-    smove = StrictRedis.smove
-    sunionstore = StrictRedis.sunionstore
-
-    if _REDIS_PY_CLUSTER:
-
-        def rename(self, src: Any, dst: Any) -> Any:
-            """
-            Rename `src` to `dst`, not atomic if the keys are in different slots.
-
-            redis-py-cluster deletes `dst` before it writes it. Here one
-            `RESTORE ... REPLACE` does both, so a refused write changes no key.
-            """
-            if src == dst:
-                raise ResponseError("source and destination objects are the same")
-            if len(self._group_by_slot([src, dst])) == 1:
-                return self.execute_command("RENAME", src, dst)
-            data = self.dump(src)
-            ttl = self.pttl(src)
-            # `PTTL` gives -1 for no TTL, and -2 for no key. `RESTORE` takes 0
-            # for no TTL, so a TTL of less than 1 ms becomes 1.
-            if data is None or ttl == -2:
-                raise ResponseError("no such key")
-            self.restore(dst, 0 if ttl == -1 else max(ttl, 1), data, replace=True)
-            self.delete(src)
-            return True
 
     def pipeline(
         self, transaction: Optional[bool] = None, shard_hint: Any = None

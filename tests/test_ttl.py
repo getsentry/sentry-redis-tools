@@ -15,7 +15,6 @@ from sentry_redis_tools import (
     set_config,
 )
 from sentry_redis_tools import config as config_module
-from sentry_redis_tools import redis_client as redis_client_module
 from sentry_redis_tools.commands import lookup_command
 from sentry_redis_tools.config import TtlPolicy
 from sentry_redis_tools.ttl import UnitCheck, check_unit
@@ -30,16 +29,7 @@ from tests.test_redis_client import (
     _plain,
 )
 
-try:
-    from redis.exceptions import RedisClusterException
-except ImportError:
-    from rediscluster.exceptions import RedisClusterException
-
 Command = tuple[Any, ...]
-
-redis_py_cluster_only = pytest.mark.skipif(
-    not redis_client_module._REDIS_PY_CLUSTER, reason="redis-py-cluster 2.x only"
-)
 
 
 # The check of one unit, with no server.
@@ -234,7 +224,6 @@ def _client(
     policy: TtlPolicy,
     metrics: RecordingMetrics,
     use_case: str = "uc",
-    decode_responses: bool = True,
 ) -> RedisClient:
     _flush("single" if kind == "single" else "cluster")
     cluster = {
@@ -243,7 +232,7 @@ def _client(
         "prefixed": {**CLUSTER, "key_prefix": PREFIX},
     }[kind]
     set_config({"clusters": {"default": cluster}}, metrics=metrics, ttl_policy=policy)
-    return get_client(use_case, decode_responses=decode_responses)
+    return get_client(use_case)
 
 
 def _server_ttl(kind: str, key: str) -> int:
@@ -475,105 +464,6 @@ def test_enforce_after_watch(metrics: RecordingMetrics) -> None:
         pipe.set("k", "v")
         pipe.expire("k", 60)
         assert pipe.execute() == [True, True]
-
-
-# Methods that redis-py-cluster builds from several commands.
-
-
-@pytest.mark.parametrize(
-    "call",
-    [
-        lambda c: c.rpoplpush("{u}list", "{u}d"),
-        lambda c: c.brpoplpush("{u}list", "{u}d", timeout=1),
-        lambda c: c.smove("{u}set", "{u}d", "m"),
-        lambda c: c.sdiffstore("{u}d", ["{u}set", "{u}none"]),
-        lambda c: c.sinterstore("{u}d", ["{u}set", "{u}set"]),
-        lambda c: c.sunionstore("{u}d", ["{u}set", "{u}none"]),
-    ],
-    ids=[
-        "rpoplpush",
-        "brpoplpush",
-        "smove",
-        "sdiffstore",
-        "sinterstore",
-        "sunionstore",
-    ],
-)
-def test_refused_move_or_store_changes_no_key(
-    call: Callable[[Any], Any], metrics: RecordingMetrics
-) -> None:
-    c = _client("cluster", "enforce", metrics)
-    plain = _plain("cluster")
-    plain.rpush("{u}list", "a", "m")
-    plain.sadd("{u}set", "a", "m")
-    plain.set("{u}d", "old")
-    with pytest.raises(MissingTTLError):
-        call(c)
-    assert plain.lrange("{u}list", 0, -1) == [b"a", b"m"]
-    assert plain.smembers("{u}set") == {b"a", b"m"}
-    assert plain.get("{u}d") == b"old"
-
-
-def test_move_and_store_replies_on_cluster(metrics: RecordingMetrics) -> None:
-    c = _client("cluster", "report", metrics)
-    c.rpush("{u}list", "a", "b")
-    c.sadd("{u}set", "a", "b")
-    c.sadd("{u}other", "b")
-    assert c.rpoplpush("{u}list", "{u}l2") == "b"
-    assert c.brpoplpush("{u}list", "{u}l2", timeout=1) == "a"
-    assert c.lrange("{u}l2", 0, -1) == ["a", "b"]
-    assert c.sdiffstore("{u}d", ["{u}set", "{u}other"]) == 1
-    assert c.sinterstore("{u}d", ["{u}set", "{u}other"]) == 1
-    assert c.sunionstore("{u}d", ["{u}set", "{u}other"]) == 2
-    assert c.smove("{u}set", "{u}s2", "a")
-    assert c.smembers("{u}s2") == {"a"}
-    with pytest.raises(RedisClusterException):
-        c.sunionstore("a", ["b", "c"])
-
-
-# The payload of `DUMP` is binary, so these clients do not decode replies.
-
-
-@redis_py_cluster_only
-def test_refused_cross_slot_rename_changes_no_key(metrics: RecordingMetrics) -> None:
-    c = _client("cluster", "enforce", metrics, decode_responses=False)
-    plain = _plain("cluster")
-    plain.set("a", "new")
-    plain.set("b", "old")
-    with pytest.raises(MissingTTLError):
-        c.rename("a", "b")
-    assert plain.get("a") == b"new"
-    assert plain.get("b") == b"old"
-    assert _ttl_calls(metrics) == [_violation("RESTORE", "enforce")]
-
-
-@redis_py_cluster_only
-@pytest.mark.parametrize("kind", ["cluster", "prefixed"])
-def test_cross_slot_rename(kind: str, metrics: RecordingMetrics) -> None:
-    c = _client(kind, "enforce", metrics, decode_responses=False)
-    c.set("a", "new", ex=60)
-    c.set("b", "old", ex=600)
-    assert c.rename("a", "b")
-    assert c.get("b") == b"new"
-    assert 0 < _server_ttl(kind, "b") <= 60
-    assert _server_ttl(kind, "a") == -2
-
-    assert c.renamenx("b", "c")
-    assert c.get("c") == b"new"
-    with pytest.raises(ResponseError, match="no such key"):
-        c.rename("a", "c")
-    with pytest.raises(ResponseError, match="are the same"):
-        c.rename("c", "c")
-    assert c.get("c") == b"new"
-
-
-@redis_py_cluster_only
-def test_cross_slot_rename_in_report_keeps_no_ttl(metrics: RecordingMetrics) -> None:
-    c = _client("cluster", "report", metrics, decode_responses=False)
-    c.set("a", "new")
-    assert c.rename("a", "b")
-    assert _server_ttl("cluster", "b") == -1
-    assert _server_ttl("cluster", "a") == -2
 
 
 def test_policies_with_no_metrics_backend() -> None:
