@@ -139,8 +139,7 @@ class RedisClient:
     use_case: str
     cluster_name: str
     _pipeline_class: type[RedisClientPipeline]
-    # The `kind` metric tag: the config kind name.
-    _kind: str
+    _kind: str  # for metrics only
 
     def __init__(
         self,
@@ -155,8 +154,7 @@ class RedisClient:
         self.use_case = use_case
         self.cluster_name = cluster_name
         self._backing = backing
-        # None records nothing
-        self._metrics = metrics
+        self._metrics = metrics  # None means nothing gets recorded
 
     def __getattr__(self, name: str) -> Any:
         # Disable attribute forwarding so we don't end up doing stuff like copying
@@ -211,8 +209,6 @@ class RedisClient:
         self._record_command(metrics, entry.name, time.monotonic() - start, None)
         return reply
 
-    # Metrics.
-
     def _record_command(
         self,
         metrics: Metrics,
@@ -221,7 +217,7 @@ class RedisClient:
         error: Optional[Exception],
     ) -> None:
         """
-        Record one command that was sent at once, not in a pipeline queue
+        Record one command (not in a pipeline queue)
         """
         metrics.increment(
             "redis.client.command", tags=self._command_tags(name, pipeline=False)
@@ -283,8 +279,7 @@ class RedisClient:
         send: Callable[[], list[Any]],
     ) -> list[Any]:
         """
-        Hook called when a pipeline is executed. The default records the metrics of the
-        queue and of `send`, and returns the replies of `send` unchanged
+        Hook called when a pipeline is executed
         """
         metrics = self._metrics
         if metrics is None:
@@ -417,9 +412,6 @@ class RedisClientPipeline:
     def execute_command(self, *args: Any, **kwargs: Any) -> Any:
         """
         Check the command, add the key prefix, and queue the command.
-
-        A queued command records its metrics at `execute()`. A command sent
-        at once (after `watch()`) records them here, as a single command.
         """
         client = self._use_case_client
         entry, sent_args = client._prepare(args)
@@ -449,7 +441,7 @@ class RedisClientPipeline:
         """
         queue = self._use_case_queue
         if not queue and not getattr(self, "watching", False):
-            # The backing pipeline sends nothing, so the hook does not run.
+            # don't send metrics for empty pipelines
             return self._send_queue(raise_on_error)
         transaction = self._use_case_transaction or bool(
             getattr(self, "explicit_transaction", False)

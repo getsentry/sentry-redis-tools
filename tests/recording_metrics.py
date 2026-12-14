@@ -1,18 +1,15 @@
 """
-Helpers for tests of code that uses `sentry_redis_tools`.
+A metrics backend for tests, which records the calls it gets.
 """
 
 from typing import Literal, NamedTuple, Optional, Union
 
 from sentry_redis_tools.metrics import Metrics, Tags
 
-__all__ = ["MetricCall", "RecordingMetrics"]
-
 
 class MetricCall(NamedTuple):
     """
-    One call to a `RecordingMetrics`. `tags` is a copy of the tags given, and
-    empty when none were given.
+    One call to a `RecordingMetrics`
     """
 
     type: Literal["increment", "gauge", "timing"]
@@ -23,7 +20,7 @@ class MetricCall(NamedTuple):
 
 class RecordingMetrics(Metrics):
     """
-    A metrics backend that keeps each call in `calls`, in order, for assertions.
+    A metrics backend that keeps each call in `calls`, in order, for assertions
 
     Example::
 
