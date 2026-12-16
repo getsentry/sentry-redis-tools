@@ -1,7 +1,10 @@
+import importlib
+import sys
 from typing import Collection, Optional, Sequence, Union
 
 import pytest
 
+from sentry_redis_tools import cardinality_limiter, clients
 from sentry_redis_tools.clients import StrictRedis, BlasterClient, RedisCluster
 from sentry_redis_tools.cardinality_limiter import (
     CardinalityLimiter,
@@ -258,3 +261,19 @@ def test_regression_mixed_order(limiter: RedisCardinalityLimiter) -> None:
         9,
         5,
     ]
+
+
+def test_redis_client_without_rb(monkeypatch: pytest.MonkeyPatch) -> None:
+    """
+    Without rb installed, the limiter takes a redis-py client
+    """
+    try:
+        with monkeypatch.context() as patch:
+            patch.setitem(sys.modules, "rb", None)
+            importlib.reload(clients)
+            reloaded = importlib.reload(cardinality_limiter)
+            limiter = reloaded.RedisCardinalityLimiter(StrictRedis())
+            assert isinstance(limiter.backend, reloaded.RedisClusterBackend)
+    finally:
+        importlib.reload(clients)
+        importlib.reload(cardinality_limiter)

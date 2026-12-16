@@ -1,14 +1,23 @@
-from typing import NoReturn
+from typing import TYPE_CHECKING
 
 try:
     from redis import RedisCluster
 except ImportError:
     from rediscluster import RedisCluster
 
-try:
+if TYPE_CHECKING:
     from rb import Cluster as BlasterClient
-except ImportError:
-    BlasterClient = NoReturn
+else:
+    try:
+        from rb import Cluster as BlasterClient
+    except ImportError:
+
+        class BlasterClient:
+            """
+            Stands in for `rb.Cluster` when rb is not installed, so that
+            `isinstance` checks against it are false instead of raising
+            """
+
 
 from redis import StrictRedis
 
