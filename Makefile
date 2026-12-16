@@ -15,8 +15,8 @@ format:
 .PHONY: format
 
 lint:
-	mypy sentry_redis_tools/ tests/ --strict --config-file mypy.ini
-	flake8 sentry_redis_tools/ tests/
+	ty check
+	ruff check
 .PHONY: lint
 
 docs:

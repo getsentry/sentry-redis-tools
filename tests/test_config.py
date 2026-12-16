@@ -46,7 +46,8 @@ def _valid_config() -> dict[str, Any]:
     }
 
 
-def _problems(config: Any, **kwargs: Any) -> list[str]:
+# Any: tests pass values outside the declared types to check the validation
+def _problems(config: object, **kwargs: Any) -> list[str]:  # noqa: ANN401
     with pytest.raises(InvalidConfigError) as excinfo:
         set_config(config, **kwargs)
     return excinfo.value.problems
@@ -99,7 +100,8 @@ def test_model_defaults() -> None:
 def test_model_is_frozen() -> None:
     single = SingleClusterConfig(host="localhost")
     with pytest.raises(AttributeError):
-        single.host = "other"  # type: ignore[misc]
+        # the assignment must fail at runtime
+        single.host = "other"  # ty: ignore[invalid-assignment]
 
 
 def test_set_config_builds_model_with_defaults() -> None:
@@ -407,7 +409,7 @@ def test_several_problems_raise_one_error() -> None:
         ),
     ],
 )
-def test_validation_rule(config: Any, expected: str) -> None:
+def test_validation_rule(config: object, expected: str) -> None:
     assert _problems(config) == [expected]
 
 
@@ -457,7 +459,8 @@ def test_policy_override_for_unknown_use_case() -> None:
 
 
 @pytest.mark.parametrize("policy", ["drop", None, ["enforce"]])
-def test_bad_ttl_policy_values(policy: Any) -> None:
+# Any: the policies are outside the declared type, to check the validation
+def test_bad_ttl_policy_values(policy: Any) -> None:  # noqa: ANN401
     problems = _problems(
         _valid_config(),
         ttl_policy=policy,
@@ -507,6 +510,7 @@ def test_use_cases_as_str_enum() -> None:
 
     state = _state()
     assert state.use_cases == frozenset(["ratelimits", "processing"])
+    assert state.use_cases is not None
     assert dict(state.ttl_policy_overrides) == {"ratelimits": "enforce"}
     assert all(type(name) is str for name in state.use_cases)
     assert all(type(name) is str for name in state.ttl_policy_overrides)

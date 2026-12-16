@@ -1,7 +1,8 @@
 from typing import TYPE_CHECKING
 
 try:
-    from redis import RedisCluster
+    # redis-py 4.x only; the type check runs on redis-py 3.x
+    from redis import RedisCluster  # ty: ignore[missing-module-member]
 except ImportError:
     from rediscluster import RedisCluster
 

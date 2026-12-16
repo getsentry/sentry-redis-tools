@@ -29,8 +29,10 @@ from typing import (
     NamedTuple,
     NoReturn,
     Optional,
+    Self,
     Sequence,
     Union,
+    override,
 )
 
 from redis.client import Pipeline, list_or_args
@@ -61,7 +63,10 @@ from sentry_redis_tools.metrics import Metrics
 from sentry_redis_tools.retrying_cluster import RetryingRedisCluster
 
 try:
-    from redis.exceptions import RedisClusterException
+    # redis-py 4.x only; the type check runs on redis-py 3.x
+    from redis.exceptions import (
+        RedisClusterException,  # ty: ignore[missing-module-member]
+    )
 except ImportError:
     from rediscluster.exceptions import RedisClusterException
 
@@ -91,12 +96,15 @@ _REDIS_PY_CLUSTER_BASE_ARGS: Mapping[str, Any] = {
 
 # True when the cluster class is redis-py-cluster 2.x (redis-py 3.x), False
 # when it is `redis.RedisCluster` (redis-py 4.x).
-_REDIS_PY_CLUSTER: bool = RedisCluster.__module__.startswith("rediscluster")
+_REDIS_PY_CLUSTER = RedisCluster.__module__.startswith("rediscluster")
 
 if _REDIS_PY_CLUSTER:
     from rediscluster.pipeline import ClusterPipeline
 else:
-    from redis.cluster import ClusterPipeline
+    # redis-py 4.x only; the type check runs on redis-py 3.x
+    from redis.cluster import ClusterPipeline  # ty: ignore[import-not-found]
+
+type _BackingClient = FailoverRedis | RetryingRedisCluster
 
 
 class _Backing:
@@ -107,12 +115,12 @@ class _Backing:
     so use cases on one cluster share it
     """
 
-    def __init__(self, factory: Callable[[], Any]) -> None:
+    def __init__(self, factory: Callable[[], _BackingClient]) -> None:
         self._factory = factory
         self._lock = threading.Lock()
-        self.client: Any = None
+        self.client: Optional[_BackingClient] = None
 
-    def get(self) -> Any:
+    def get(self) -> _BackingClient:
         with self._lock:
             if self.client is None:
                 self.client = self._factory()
@@ -157,7 +165,8 @@ class RedisClient:
         self._backing = backing
         self._metrics = metrics  # None means nothing gets recorded
 
-    def __getattr__(self, name: str) -> Any:
+    # Any: forwards the command methods of the backing client
+    def __getattr__(self, name: str) -> Any:  # noqa: ANN401
         # Disable attribute forwarding so we don't end up doing stuff like copying
         # the backing client (in which case we'd open a new connection).
         #
@@ -168,6 +177,7 @@ class RedisClient:
             raise AttributeError(name)
         return getattr(self._backing.get(), name)
 
+    @override
     def __repr__(self) -> str:
         return (
             f"<{type(self).__name__} use_case={self.use_case!r} "
@@ -184,7 +194,8 @@ class RedisClient:
         should not close it
         """
 
-    def execute_command(self, *args: Any, **kwargs: Any) -> Any:
+    # Any: a Redis reply, typed as redis-py's own execute_command
+    def execute_command(self, *args: object, **kwargs: object) -> Any:  # noqa: ANN401
         """
         Check the command and send it to the backing client.
         """
@@ -193,8 +204,11 @@ class RedisClient:
         return self._strip_reply(entry, reply)
 
     def _send(
-        self, entry: CommandInfo, args: tuple[Any, ...], kwargs: Mapping[str, Any]
-    ) -> Any:
+        self,
+        entry: CommandInfo,
+        args: tuple[object, ...],
+        kwargs: Mapping[str, object],
+    ) -> object:
         """
         Send one command to the backing client and record its metrics.
         """
@@ -252,20 +266,22 @@ class RedisClient:
             },
         )
 
-    def _prepare(self, args: Sequence[Any]) -> tuple[CommandInfo, tuple[Any, ...]]:
+    def _prepare(
+        self, args: Sequence[object]
+    ) -> tuple[CommandInfo, tuple[object, ...]]:
         """
         Check the command and return its table entry and the arguments to send
         """
         return lookup_command(args), tuple(args)
 
-    def _strip_reply(self, entry: CommandInfo, reply: Any) -> Any:
+    def _strip_reply(self, entry: CommandInfo, reply: object) -> object:
         """
         The reply as the caller sees it
         """
         return reply
 
     def pipeline(
-        self, transaction: Optional[bool] = True, shard_hint: Any = None
+        self, transaction: Optional[bool] = True, shard_hint: object = None
     ) -> RedisClientPipeline:
         """
         A pipeline that queues commands until executed
@@ -277,8 +293,8 @@ class RedisClient:
         self,
         commands: Sequence[QueuedCommand],
         transaction: bool,
-        send: Callable[[], list[Any]],
-    ) -> list[Any]:
+        send: Callable[[], list[object]],
+    ) -> list[object]:
         """
         Hook called when a pipeline is executed
         """
@@ -322,26 +338,26 @@ class RedisClient:
 
     def lock(
         self,
-        name: Any,
+        name: object,
         timeout: Optional[float] = None,
         sleep: float = 0.1,
         *,
-        lock_class: Optional[type[Any]] = None,
-        **kwargs: Any,
-    ) -> Any:
+        lock_class: Optional[type[Lock]] = None,
+        **kwargs: object,
+    ) -> Lock:
         """
         A redis-py lock on the key `name`
         """
-        lock_class = _client_lock_class(lock_class or Lock)  # type: ignore[arg-type]
+        lock_class = _client_lock_class(lock_class or Lock)
         return lock_class(self, name, timeout=timeout, sleep=sleep, **kwargs)
 
-    def pubsub(self, *args: Any, **kwargs: Any) -> NoReturn:
+    def pubsub(self, *args: object, **kwargs: object) -> NoReturn:
         raise UnsupportedCommandError("pubsub is not supported")
 
-    def monitor(self, *args: Any, **kwargs: Any) -> NoReturn:
+    def monitor(self, *args: object, **kwargs: object) -> NoReturn:
         raise UnsupportedCommandError("monitor is not supported")
 
-    def client(self, *args: Any, **kwargs: Any) -> NoReturn:
+    def client(self, *args: object, **kwargs: object) -> NoReturn:
         raise UnsupportedCommandError("client is not supported")
 
 
@@ -355,8 +371,8 @@ class QueuedCommand(NamedTuple):
     """
 
     entry: CommandInfo
-    args: tuple[Any, ...]
-    sent_args: tuple[Any, ...]
+    args: tuple[object, ...]
+    sent_args: tuple[object, ...]
 
 
 class RedisClientPipeline:
@@ -377,22 +393,24 @@ class RedisClientPipeline:
     """
 
     # pipeline class returned by the backing client
-    _backing_class: type[Any]
+    _backing_class: type[object]
 
     _use_case_client: RedisClient
     _use_case_transaction: bool
     _use_case_queue: list[QueuedCommand]
 
     if TYPE_CHECKING:
-
-        def __getattr__(self, name: str) -> Any: ...
+        # Any: forwards the command methods of the backing pipeline
+        def __getattr__(self, name: str) -> Any: ...  # noqa: ANN401
         def __len__(self) -> int: ...
-        def __enter__(self) -> RedisClientPipeline: ...
-        def __exit__(self, *args: Any) -> None: ...
+        def __enter__(self) -> Self: ...
+        def __exit__(
+            self, exc_type: object, exc_value: object, traceback: object
+        ) -> None: ...
 
     @classmethod
     def _adopt(
-        cls, pipe: Any, client: RedisClient, transaction: bool
+        cls, pipe: object, client: RedisClient, transaction: bool
     ) -> RedisClientPipeline:
         """
         Turn the backing client's pipeline into the pipeline of `client`.
@@ -405,15 +423,15 @@ class RedisClientPipeline:
                 f"the backing client returned a {type(pipe).__name__}, "
                 f"expected a {cls._backing_class.__name__}"
             )
-        # Set the fields before the class changes
+        pipe.__class__ = cls
+        assert isinstance(pipe, cls)
         pipe._use_case_client = client
         pipe._use_case_transaction = transaction
         pipe._use_case_queue = []
-        pipe.__class__ = cls
-        result: RedisClientPipeline = pipe
-        return result
+        return pipe
 
-    def execute_command(self, *args: Any, **kwargs: Any) -> Any:
+    # Any: the pipeline itself when queued, else a Redis reply
+    def execute_command(self, *args: object, **kwargs: object) -> Any:  # noqa: ANN401
         """
         Check the command, add the key prefix, and queue the command.
         """
@@ -422,7 +440,10 @@ class RedisClientPipeline:
         metrics = client._metrics
         start = time.monotonic()
         try:
-            result = super().execute_command(*sent_args, **kwargs)  # type: ignore[misc]
+            # mixin: the next class in the MRO is the backing pipeline class
+            result = super().execute_command(  # ty: ignore[missing-attribute]
+                *sent_args, **kwargs
+            )
         except Exception as e:
             if metrics is not None:
                 client._record_command(metrics, entry.name, time.monotonic() - start, e)
@@ -434,8 +455,9 @@ class RedisClientPipeline:
             client._record_command(metrics, entry.name, time.monotonic() - start, None)
         return client._strip_reply(entry, result)
 
-    def _send_queue(self, raise_on_error: bool) -> list[Any]:
-        return list(super().execute(raise_on_error))  # type: ignore[misc]
+    def _send_queue(self, raise_on_error: bool) -> list[object]:
+        # mixin: the next class in the MRO is the backing pipeline class
+        return list(super().execute(raise_on_error))  # ty: ignore[missing-attribute]
 
     def execute(self, raise_on_error: bool = True) -> list[Any]:
         """
@@ -469,7 +491,8 @@ class RedisClientPipeline:
         Drop the queue and the `WATCH` state
         """
         self._use_case_queue = []
-        super().reset()  # type: ignore[misc]
+        # mixin: the next class in the MRO is the backing pipeline class
+        super().reset()  # ty: ignore[missing-attribute]
 
     def close(self) -> None:
         """
@@ -479,20 +502,20 @@ class RedisClientPipeline:
 
     # Helpers that would send commands outside of `execute_command`.
 
-    def pipeline(self, *args: Any, **kwargs: Any) -> NoReturn:
+    def pipeline(self, *args: object, **kwargs: object) -> NoReturn:
         raise UnsupportedCommandError("pipeline is not supported in a pipeline")
 
-    def pubsub(self, *args: Any, **kwargs: Any) -> NoReturn:
+    def pubsub(self, *args: object, **kwargs: object) -> NoReturn:
         raise UnsupportedCommandError("pubsub is not supported")
 
-    def monitor(self, *args: Any, **kwargs: Any) -> NoReturn:
+    def monitor(self, *args: object, **kwargs: object) -> NoReturn:
         raise UnsupportedCommandError("monitor is not supported")
 
-    def client(self, *args: Any, **kwargs: Any) -> NoReturn:
+    def client(self, *args: object, **kwargs: object) -> NoReturn:
         raise UnsupportedCommandError("client is not supported")
 
 
-class StrictRedisClientPipeline(RedisClientPipeline, Pipeline):  # type: ignore
+class StrictRedisClientPipeline(RedisClientPipeline, Pipeline):
     """
     The pipeline of a `StrictRedisClient`. The command methods are the ones
     of `redis.client.Pipeline`, so `watch`, `multi`, `unwatch` and `discard`
@@ -502,7 +525,7 @@ class StrictRedisClientPipeline(RedisClientPipeline, Pipeline):  # type: ignore
     _backing_class = Pipeline
 
 
-class RedisClusterClientPipeline(RedisClientPipeline, ClusterPipeline):  # type: ignore
+class RedisClusterClientPipeline(RedisClientPipeline, ClusterPipeline):
     """
     The pipeline of a `RedisClusterClient`. The command methods are the ones
     of the cluster pipeline class (redis-py-cluster 2.x on redis-py 3.x,
@@ -514,9 +537,10 @@ class RedisClusterClientPipeline(RedisClientPipeline, ClusterPipeline):  # type:
     raise `UnsupportedCommandError`.
     """
 
-    _backing_class = ClusterPipeline
+    # Unknown on the redis-py 4.x import path, which the type check cannot resolve
+    _backing_class = ClusterPipeline  # ty: ignore[unsound-assignment]
 
-    def watch(self, *names: Any) -> NoReturn:
+    def watch(self, *names: object) -> NoReturn:
         raise UnsupportedCommandError("watch is not supported on a cluster")
 
     def multi(self) -> NoReturn:
@@ -525,15 +549,16 @@ class RedisClusterClientPipeline(RedisClientPipeline, ClusterPipeline):  # type:
     def unwatch(self) -> NoReturn:
         raise UnsupportedCommandError("unwatch is not supported on a cluster")
 
-    def transaction(self, *args: Any, **kwargs: Any) -> NoReturn:
+    def transaction(self, *args: object, **kwargs: object) -> NoReturn:
         raise UnsupportedCommandError("transaction is not supported in a pipeline")
 
-    def touch(self, *names: Any) -> RedisClientPipeline:
+    def touch(self, *names: object) -> RedisClientPipeline:
         # redis-py 4.x splits `TOUCH` by slot with a pipeline of its own.
-        result: RedisClientPipeline = self.execute_command("TOUCH", *names)
+        result = self.execute_command("TOUCH", *names)
+        assert isinstance(result, RedisClientPipeline)
         return result
 
-    def scan_iter(self, *args: Any, **kwargs: Any) -> NoReturn:
+    def scan_iter(self, *args: object, **kwargs: object) -> NoReturn:
         # redis-py-cluster 2.x sends `SCAN` to the nodes at once.
         raise UnsupportedCommandError("scan_iter is not supported in a pipeline")
 
@@ -543,21 +568,25 @@ class RedisClientScript:
     A Lua script that runs through a `RedisClient`
     """
 
-    def __init__(self, registered_client: RedisClient, script: Union[str, bytes]):
+    def __init__(
+        self, registered_client: RedisClient, script: Union[str, bytes]
+    ) -> None:
         self.registered_client = registered_client
         self.script = script
         body = script.encode("utf-8") if isinstance(script, str) else script
         self.sha = hashlib.sha1(body).hexdigest()
 
+    @override
     def __repr__(self) -> str:
         return f"<{type(self).__name__} sha={self.sha!r}>"
 
+    # Any: the script's Redis reply, or the pipeline itself when queued
     def __call__(
         self,
-        keys: Optional[Sequence[Any]] = None,
-        args: Optional[Iterable[Any]] = None,
+        keys: Optional[Sequence[object]] = None,
+        args: Optional[Iterable[object]] = None,
         client: Union[RedisClient, RedisClientPipeline, None] = None,
-    ) -> Any:
+    ) -> Any:  # noqa: ANN401
         if client is None:
             client = self.registered_client
         keys = list(keys or ())
@@ -577,7 +606,7 @@ class RedisClientScript:
 
 
 @functools.cache
-def _client_lock_class(lock_class: type[Any]) -> type[Any]:
+def _client_lock_class(lock_class: type[Lock]) -> type[Lock]:
     """
     A subclass of `lock_class` with its own Lua scripts.
 
@@ -585,14 +614,21 @@ def _client_lock_class(lock_class: type[Any]) -> type[Any]:
     a lock is made, so a `RedisClientScript` saved on a class that
     plain redis-py clients also use breaks their locks.
     """
-    return type(
+    # the base is the lock class that the caller picks
+    subclass = type(
         f"_Client{lock_class.__name__}",
-        (lock_class,),
+        (lock_class,),  # ty: ignore[unsupported-dynamic-base]
         {"lua_release": None, "lua_extend": None, "lua_reacquire": None},
     )
+    assert issubclass(subclass, lock_class)
+    return subclass
 
 
-class StrictRedisClient(RedisClient, StrictRedis):  # type: ignore
+# `lock` takes its redis-py options as keywords: redis-py 3.x and 4.x order them
+# differently.
+class StrictRedisClient(
+    RedisClient, StrictRedis
+):  # ty: ignore[incompatible-method-override]
     """
     The use case client for a `single` cluster.
     """
@@ -601,7 +637,7 @@ class StrictRedisClient(RedisClient, StrictRedis):  # type: ignore
     _kind = "single"
 
 
-class RedisClusterClient(RedisClient, RedisCluster):  # type: ignore
+class RedisClusterClient(RedisClient, RedisCluster):
     """
     The use case client for a `cluster` cluster.
 
@@ -621,24 +657,28 @@ class RedisClusterClient(RedisClient, RedisCluster):  # type: ignore
     # loops forever in a subclass. On 4.x this is the same method.
     pfcount = StrictRedis.pfcount
 
+    @override
     def pipeline(
-        self, transaction: Optional[bool] = None, shard_hint: Any = None
+        self, transaction: Optional[bool] = None, shard_hint: object = None
     ) -> RedisClientPipeline:
-        if transaction:
+        if transaction is not None and transaction:
             raise UnsupportedCommandError("transactions are not supported on a cluster")
         if shard_hint:
             raise UnsupportedCommandError("shard_hint is not supported on a cluster")
         return super().pipeline(None, None)
 
-    def transaction(self, *args: Any, **kwargs: Any) -> NoReturn:
+    def transaction(self, *args: object, **kwargs: object) -> NoReturn:
         raise UnsupportedCommandError("transactions are not supported on a cluster")
 
-    def _prepare(self, args: Sequence[Any]) -> tuple[CommandInfo, tuple[Any, ...]]:
+    @override
+    def _prepare(
+        self, args: Sequence[object]
+    ) -> tuple[CommandInfo, tuple[object, ...]]:
         entry = lookup_command(args)
         self._check_slots(entry, args)
         return entry, tuple(args)
 
-    def _check_slots(self, entry: CommandInfo, args: Sequence[Any]) -> None:
+    def _check_slots(self, entry: CommandInfo, args: Sequence[object]) -> None:
         """
         Raise if the keys of the command are in different slots
         """
@@ -650,13 +690,13 @@ class RedisClusterClient(RedisClient, RedisCluster):  # type: ignore
                     f"{entry.name} - all keys must map to the same key slot"
                 )
 
-    def _slot(self, key: Any) -> int:
+    def _slot(self, key: object) -> int:
         backing = self._backing.get()
         if _REDIS_PY_CLUSTER:
             return int(backing.connection_pool.nodes.keyslot(key))
         return int(backing.keyslot(key))
 
-    def _group_by_slot(self, keys: Sequence[Any]) -> list[list[int]]:
+    def _group_by_slot(self, keys: Sequence[object]) -> list[list[int]]:
         """
         The indexes of `keys`, grouped by slot.
         """
@@ -665,27 +705,27 @@ class RedisClusterClient(RedisClient, RedisCluster):  # type: ignore
             groups.setdefault(self._slot(key), []).append(index)
         return list(groups.values())
 
-    def _sum_by_slot(self, command: str, keys: Sequence[Any]) -> int:
+    def _sum_by_slot(self, command: str, keys: Sequence[object]) -> int:
         return sum(
             int(self.execute_command(command, *[keys[i] for i in indexes]))
             for indexes in self._group_by_slot(keys)
         )
 
-    def delete(self, *keys: Any) -> int:
+    def delete(self, *keys: object) -> int:
         return self._sum_by_slot("DEL", keys)
 
-    def exists(self, *keys: Any) -> int:
+    def exists(self, *keys: object) -> int:
         return self._sum_by_slot("EXISTS", keys)
 
-    def touch(self, *keys: Any) -> int:
+    def touch(self, *keys: object) -> int:
         return self._sum_by_slot("TOUCH", keys)
 
-    def unlink(self, *keys: Any) -> int:
+    def unlink(self, *keys: object) -> int:
         return self._sum_by_slot("UNLINK", keys)
 
-    def mget_nonatomic(self, keys: Any, *args: Any) -> list[Any]:
+    def mget_nonatomic(self, keys: object, *args: object) -> list[Any]:
         names = list_or_args(keys, args)
-        values: list[Any] = [None] * len(names)
+        values: list[object] = [None] * len(names)
         for indexes in self._group_by_slot(names):
             reply = self.execute_command("MGET", *[names[i] for i in indexes])
             for index, value in zip(indexes, reply):
@@ -700,50 +740,65 @@ class RedisClusterClient(RedisClient, RedisCluster):  # type: ignore
         ]
 
 
-def _build_backing(cluster: ClusterConfig, decode_responses: bool) -> Any:
+def _merge_args(*parts: Mapping[str, Any]) -> dict[str, Any]:
+    """
+    The keyword arguments of a backing client. A later part overrides an
+    earlier one.
+    """
+    return {key: value for part in parts for key, value in part.items()}
+
+
+def _build_backing(cluster: ClusterConfig, decode_responses: bool) -> _BackingClient:
     """
     Build the backing client of a cluster. Base arguments are merged under
     `client_args`.
     """
     if isinstance(cluster, SingleClusterConfig):
         return FailoverRedis(
-            **{
-                **_BASE_ARGS,
-                **cluster.client_args,
-                "host": cluster.host,
-                "port": cluster.port,
-                "db": cluster.db,
-                "decode_responses": decode_responses,
-            }
+            **_merge_args(
+                _BASE_ARGS,
+                cluster.client_args,
+                {
+                    "host": cluster.host,
+                    "port": cluster.port,
+                    "db": cluster.db,
+                    "decode_responses": decode_responses,
+                },
+            )
         )
 
     if _REDIS_PY_CLUSTER:
         return RetryingRedisCluster(
-            **{
-                **_CLUSTER_BASE_ARGS,
-                **_REDIS_PY_CLUSTER_BASE_ARGS,
-                **cluster.client_args,
-                # A new list each time: redis-py-cluster changes the dicts.
+            **_merge_args(
+                _CLUSTER_BASE_ARGS,
+                _REDIS_PY_CLUSTER_BASE_ARGS,
+                cluster.client_args,
+                {
+                    # A new list each time: redis-py-cluster changes the dicts.
+                    "startup_nodes": [
+                        {"host": host.host, "port": host.port} for host in cluster.hosts
+                    ],
+                    "read_from_replicas": cluster.read_from_replicas,
+                    "decode_responses": decode_responses,
+                },
+            )
+        )
+
+    # redis-py 4.x only; the type check runs on redis-py 3.x
+    from redis.cluster import ClusterNode  # ty: ignore[import-not-found]
+
+    return RetryingRedisCluster(
+        **_merge_args(
+            _CLUSTER_BASE_ARGS,
+            cluster.client_args,
+            {
                 "startup_nodes": [
-                    {"host": host.host, "port": host.port} for host in cluster.hosts
+                    ClusterNode(host.host, host.port) for host in cluster.hosts
                 ],
                 "read_from_replicas": cluster.read_from_replicas,
                 "decode_responses": decode_responses,
-            }
+            },
         )
-
-    from redis.cluster import ClusterNode
-
-    return RetryingRedisCluster(
-        **{
-            **_CLUSTER_BASE_ARGS,
-            **cluster.client_args,
-            "startup_nodes": [
-                ClusterNode(host.host, host.port) for host in cluster.hosts
-            ],
-            "read_from_replicas": cluster.read_from_replicas,
-            "decode_responses": decode_responses,
-        }
     )
 
 

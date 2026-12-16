@@ -1,17 +1,20 @@
 import pytest
 
-from typing import Any, Iterator, Type
+from typing import Callable, Iterator, Type
 from unittest import mock
 
 from redis.exceptions import BusyLoadingError, ConnectionError
-from sentry_redis_tools import get_client, override_config
+from sentry_redis_tools import RedisClient, get_client, override_config
+from sentry_redis_tools.clients import RedisCluster
 from sentry_redis_tools.retrying_cluster import ClusterError, RetryingRedisCluster
 
 from tests.conftest import initialize_redis_cluster
 
 
 @pytest.fixture(params=["direct", "get_client"])
-def make_client(request: pytest.FixtureRequest) -> Iterator[Any]:
+def make_client(
+    request: pytest.FixtureRequest,
+) -> Iterator[Callable[[], RedisCluster | RedisClient]]:
     """
     Return a function that builds a `RetryingRedisCluster`, or a use case
     client backed by one.
@@ -22,7 +25,7 @@ def make_client(request: pytest.FixtureRequest) -> Iterator[Any]:
     cluster = {"kind": "cluster", "hosts": [{"host": "127.0.0.1", "port": 16379}]}
     with override_config({"clusters": {"default": cluster}}):
 
-        def make() -> Any:
+        def make() -> RedisClient:
             client = get_client("test")
             # Build the backing client, as `initialize_redis_cluster` does.
             client.get("key")
@@ -44,7 +47,7 @@ def make_client(request: pytest.FixtureRequest) -> Iterator[Any]:
 def test_basic(
     execute_command: mock.Mock,
     exception_cls: Type[Exception],
-    make_client: Any,
+    make_client: Callable[[], RedisCluster | RedisClient],
 ) -> None:
     client = make_client()
 

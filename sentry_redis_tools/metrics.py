@@ -1,5 +1,5 @@
 from abc import abstractmethod
-from typing import Mapping, Optional, Protocol, Union, runtime_checkable
+from typing import Mapping, Optional, Protocol, override, runtime_checkable
 
 Tags = Mapping[str, str]
 
@@ -12,7 +12,7 @@ class Metrics(Protocol):
 
     @abstractmethod
     def increment(
-        self, name: str, value: Union[int, float] = 1, tags: Optional[Tags] = None
+        self, name: str, value: float = 1, tags: Optional[Tags] = None
     ) -> None:
         """
         Increments a counter metric by a given value.
@@ -20,18 +20,14 @@ class Metrics(Protocol):
         raise NotImplementedError
 
     @abstractmethod
-    def gauge(
-        self, name: str, value: Union[int, float], tags: Optional[Tags] = None
-    ) -> None:
+    def gauge(self, name: str, value: float, tags: Optional[Tags] = None) -> None:
         """
         Sets a gauge metric to the given value.
         """
         raise NotImplementedError
 
     @abstractmethod
-    def timing(
-        self, name: str, value: Union[int, float], tags: Optional[Tags] = None
-    ) -> None:
+    def timing(self, name: str, value: float, tags: Optional[Tags] = None) -> None:
         """
         Records a timing metric.
         """
@@ -43,17 +39,16 @@ class DummyMetricsBackend(Metrics):
     Default metrics backend that does not record anything.
     """
 
+    @override
     def increment(
-        self, name: str, value: Union[int, float] = 1, tags: Optional[Tags] = None
+        self, name: str, value: float = 1, tags: Optional[Tags] = None
     ) -> None:
         pass
 
-    def gauge(
-        self, name: str, value: Union[int, float], tags: Optional[Tags] = None
-    ) -> None:
+    @override
+    def gauge(self, name: str, value: float, tags: Optional[Tags] = None) -> None:
         pass
 
-    def timing(
-        self, name: str, value: Union[int, float], tags: Optional[Tags] = None
-    ) -> None:
+    @override
+    def timing(self, name: str, value: float, tags: Optional[Tags] = None) -> None:
         pass

@@ -320,7 +320,7 @@ class RedisSlidingWindowRateLimiter:
                     reached_quotas.append(quota)
 
             for quota in request.quotas:
-                if quota.prefix_override:
+                if quota.prefix_override not in (None, ""):
                     quota_used_cache[id(quota)] += granted_quota
 
             results.append(

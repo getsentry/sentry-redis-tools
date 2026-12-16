@@ -3,6 +3,7 @@ from typing import Any, Iterator
 
 import pytest
 import redis
+from redis.connection import Connection
 
 from sentry_redis_tools import UnsupportedCommandError
 from sentry_redis_tools.clients import RedisCluster
@@ -231,21 +232,23 @@ def test_unsupported_command_raises(args: tuple[object, ...]) -> None:
 
 
 @pytest.fixture(scope="module")
-def connection() -> Iterator[Any]:
+def connection() -> Iterator[Connection]:
     client = redis.Redis(port=SERVER_PORT)
     conn = client.connection_pool.get_connection("COMMAND")
+    assert isinstance(conn, Connection)
     yield conn
     client.connection_pool.release(conn)
 
 
-def _call(conn: Any, *args: object) -> Any:
+# Any: a raw RESP reply
+def _call(conn: Connection, *args: object) -> Any:  # noqa: ANN401
     # Raw reply: redis-py 4.x parses `COMMAND` replies into a dict, 3.x does
     # not, so skip the response callbacks.
     conn.send_command(*args)
     return conn.read_response()
 
 
-def _text(value: Any) -> Any:
+def _text(value: object) -> object:
     return value.decode() if isinstance(value, bytes) else value
 
 
@@ -269,7 +272,7 @@ DENYOOM_EXCEPTIONS = {
 
 
 @pytest.mark.parametrize("name", sorted(COMMANDS))
-def test_entry_matches_command_info(connection: Any, name: str) -> None:
+def test_entry_matches_command_info(connection: Connection, name: str) -> None:
     entry = COMMANDS[name]
     [info] = _call(connection, "COMMAND", "INFO", name.lower().replace(" ", "|"))
     assert info is not None, f"{name} is not a command on the server"
@@ -333,7 +336,7 @@ KEY_FUNCTION_SAMPLES: dict[str, list[tuple[object, ...]]] = {
     [args for samples in KEY_FUNCTION_SAMPLES.values() for args in samples],
 )
 def test_key_function_matches_command_getkeys(
-    connection: Any, args: tuple[object, ...]
+    connection: Connection, args: tuple[object, ...]
 ) -> None:
     try:
         expected = [_text(k) for k in _call(connection, "COMMAND", "GETKEYS", *args)]

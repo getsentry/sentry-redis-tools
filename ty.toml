@@ -1,0 +1,15 @@
+[environment]
+python-version = "3.13"
+
+[analysis]
+return-type-inference = "always"
+strict-equality-semantics = true
+strict-generic-narrowing = true
+respect-type-ignore-comments = false
+
+[rules]
+all = "error"
+
+[terminal]
+error-on-warning = true
+output-format = "concise"

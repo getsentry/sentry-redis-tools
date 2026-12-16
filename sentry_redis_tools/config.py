@@ -3,12 +3,12 @@ Maps use-case names to clusters and describes each cluster
 """
 
 import json
+from collections.abc import Generator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import (
     Any,
     Iterable,
-    Iterator,
     Literal,
     Mapping,
     Optional,
@@ -87,7 +87,7 @@ def _get_state() -> Optional[_State]:
     return _state
 
 
-def load_config_file(path: str) -> Any:
+def load_config_file(path: str) -> object:
     """
     Read a JSON config file and return its parsed content (unvalidated)
     """
@@ -96,7 +96,7 @@ def load_config_file(path: str) -> Any:
 
 
 def set_config(
-    config: Mapping[str, Any],
+    config: object,
     *,
     metrics: Optional[Metrics] = None,
     use_cases: Optional[Iterable[str]] = None,
@@ -131,11 +131,11 @@ def set_config(
 
 @contextmanager
 def override_config(
-    config: Mapping[str, Any],
+    config: object,
     *,
     ttl_policy: Optional[TtlPolicy] = None,
     ttl_policy_overrides: Optional[Mapping[str, TtlPolicy]] = None,
-) -> Iterator[None]:
+) -> Generator[None]:
     """
     Replace the process-wide config, keeping current use cases.
     """
@@ -209,8 +209,9 @@ def _read_fields(
     values: dict[str, Any] = {}
     for name, (kind, default) in fields.items():
         if name in raw:
-            if _check_type(f"{prefix}{name}", raw[name], kind, problems):
-                values[name] = raw[name]
+            value = raw.get(name)
+            if _check_type(f"{prefix}{name}", value, kind, problems):
+                values[name] = value
         elif default is _REQUIRED:
             problems.append(f"{prefix}{name}: missing required field")
         else:
@@ -261,7 +262,7 @@ def _parse_cluster(
     if "kind" not in raw:
         problems.append(f"{path}.kind: missing required field")
         return None
-    kind = raw["kind"]
+    kind = raw.get("kind")
     if not _check_type(f"{path}.kind", kind, str, problems):
         return None
 
