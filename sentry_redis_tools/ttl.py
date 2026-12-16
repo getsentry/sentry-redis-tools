@@ -40,6 +40,18 @@ _OPTIONS_START: Mapping[str, int] = {
     "SET": 3,
 }
 
+# options that skip the expiry when an earlier write of the unit made the key
+_SKIPS_A_NEW_KEY: Mapping[str, frozenset[str]] = {
+    "EXPIRE": frozenset(["XX", "GT"]),
+    "EXPIREAT": frozenset(["XX", "GT"]),
+    "PEXPIRE": frozenset(["XX", "GT"]),
+    "PEXPIREAT": frozenset(["XX", "GT"]),
+    "SET": frozenset(["NX"]),
+}
+
+# commands that the server refuses when the expiry is 0 or less
+_NEEDS_A_POSITIVE_EXPIRY = frozenset(["GETEX", "PSETEX", "SET", "SETEX"])
+
 
 class UnitCheck(NamedTuple):
     """
@@ -67,8 +79,7 @@ def check_unit(commands: Sequence[tuple[CommandInfo, Sequence[object]]]) -> Unit
             continue
         expiry = _expiry(entry, words, options) if entry.sets_ttl else None
         if expiry is not None:
-            # A value that is not an integer: the server refuses the command.
-            if _int(expiry) is not None:
+            if _covers_an_earlier_write(entry, expiry, options):
                 expired_later.add(_key(words[1]))
             continue
         created = {_key(words[i]) for i in created_key_positions(entry, args)}
@@ -116,6 +127,22 @@ def _expiry(
             # A `RESTORE` with a TTL of 0 sets no TTL.
             return None
     return value
+
+
+def _covers_an_earlier_write(
+    entry: CommandInfo, expiry: object, options: Mapping[str, object]
+) -> bool:
+    """
+    True if the expiry definitely applies to a key that an earlier write made.
+    """
+    amount = _int(expiry)
+    if amount is None:
+        return False
+    if amount <= 0 and entry.name in _NEEDS_A_POSITIVE_EXPIRY:
+        return False
+    if entry.name == "RESTORE" and "REPLACE" not in options:
+        return False
+    return not _SKIPS_A_NEW_KEY.get(entry.name, frozenset()) & options.keys()
 
 
 def _key(key: object) -> str:

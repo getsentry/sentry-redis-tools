@@ -90,9 +90,12 @@ def _check(*commands: Command) -> UnitCheck:
         # A later expiry that the server refuses covers nothing
         ([("HSET", "k", "f", "v"), ("EXPIRE", "k", 60.0)], ["HSET"]),
         ([("HSET", "k", "f", "v"), ("SET", "k", "v", "EX", "soon")], ["HSET"]),
-        # A later expiry covers the write, also with a condition
-        ([("HSET", "k", "f", "v"), ("EXPIRE", "k", 60, "XX")], []),
-        ([("SET", "k", "v"), ("SET", "k", "v", "NX", "EX", 60)], []),
+        # A later expiry that the server skips covers nothing
+        ([("HSET", "k", "f", "v"), ("EXPIRE", "k", 60, "XX")], ["HSET"]),
+        ([("SET", "k", "v"), ("SET", "k", "v", "NX", "EX", 60)], ["SET"]),
+        # The skipped expiry itself writes nothing with no TTL
+        ([("SET", "k", "v", "NX", "EX", 60)], []),
+        ([("EXPIRE", "k", 60, "GT")], []),
         # `RESTORE` with a TTL of 0 sets none
         (
             [("SET", "k", "v"), ("RESTORE", "k", 0, "data", "REPLACE")],
@@ -144,9 +147,30 @@ def test_scripts_are_not_checked() -> None:
         # No time left deletes the key
         (("EXPIRE", "k", 0), True),
         (("EXPIRE", "k", -1), True),
+        (("PEXPIREAT", "k", 1), True),
+        # Conditions that a key with no TTL meets
+        (("EXPIRE", "k", 60, "NX"), True),
+        (("EXPIRE", "k", 60, "LT"), True),
+        (("SET", "k", "v", "XX", "EX", 60), True),
+        # Conditions that a key with no TTL does not meet: the server skips these
+        (("EXPIRE", "k", 60, "XX"), False),
+        (("EXPIRE", "k", 60, "GT"), False),
+        (("EXPIREAT", "k", 2000000000, "GT"), False),
+        (("PEXPIRE", "k", 1500, b"gt"), False),
+        (("PEXPIREAT", "k", 2000000000000, "XX"), False),
+        (("SET", "k", "v", "NX", "EX", 60), False),
+        (("SET", "k", "v", "EX", 60, "nx"), False),
         # The server refuses these
         (("EXPIRE", "k", "soon"), False),
         (("SET", "k", "v", "EX"), False),
+        (("SET", "k", "v", "EX", 0), False),
+        (("SET", "k", "v", "PX", -1), False),
+        (("SET", "k", "v", "EXAT", 0), False),
+        (("SETEX", "k", 0, "v"), False),
+        (("PSETEX", "k", -5, "v"), False),
+        (("GETEX", "k", "EX", 0), False),
+        # The key exists, and there is no `REPLACE`
+        (("RESTORE", "k", 1500, "data"), False),
     ],
 )
 def test_expiry_covers_an_earlier_write(expiry: Command, covers: bool) -> None:
@@ -383,6 +407,29 @@ def test_enforce_refuses_a_write_before_a_bad_expiry(
         pipe.execute()
     assert _server_ttl(kind, "h") == -2
     assert _ttl_calls(metrics) == [_violation("HSET", "enforce")]
+
+
+@pytest.mark.parametrize(
+    "expiry",
+    [
+        ("EXPIRE", "h", 60, "XX"),
+        ("EXPIRE", "h", 60, "GT"),
+        ("SET", "h", "v", "NX", "EX", 60),
+        ("SET", "h", "v", "EX", 0),
+        ("RESTORE", "h", 60, b"data"),
+    ],
+)
+def test_report_a_write_before_a_skipped_expiry(
+    expiry: Command, metrics: RecordingMetrics
+) -> None:
+    # The server leaves the hash with no TTL, so the check must count it.
+    c = _client("single", "report", metrics)
+    pipe = c.pipeline(transaction=False)
+    pipe.hset("h", "f", "v")
+    pipe.execute_command(*expiry)
+    pipe.execute(raise_on_error=False)
+    assert _server_ttl("single", "h") == -1
+    assert _ttl_calls(metrics) == [_violation("HSET", "report")]
 
 
 def test_enforce_after_watch(metrics: RecordingMetrics) -> None:
