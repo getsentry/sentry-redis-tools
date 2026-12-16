@@ -2,7 +2,9 @@
 Checks that a unit of commands leaves no key without a TTL.
 
 A unit is one command sent alone, or all commands of one pipeline or
-transaction. The check reads only the commands, not the server, so the order of
+transaction.
+
+The check reads only the commands, not the server, so the order of
 the commands matters: a write that can create a key needs an expiry in the same
 command, or in a later command of the unit.
 """

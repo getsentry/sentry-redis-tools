@@ -41,8 +41,7 @@ class NoDefaultClusterError(SentryRedisToolsError):
 
 class MissingTTLError(SentryRedisToolsError):
     """
-    A write can leave a key with no TTL, or a command removes a TTL
-    (`PERSIST`, `GETEX ... PERSIST`). Nothing was sent.
+    A write can leave a key with no TTL, or a command removes a TTL.
     """
 
 

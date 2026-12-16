@@ -12,8 +12,8 @@ Each command through this client basically does the same thing:
 
 For pipelines, queued commands go through the same checks as single commands.
 
-A write that can leave a key with no TTL breaks the TTL rule (see `ttl`). The
-TTL policy of the use case says what happens:
+A write that can leave a key with no TTL breaks the TTL rule. Each use case is designated
+a level of TTL enforcement:
 - `enforce`: raise `MissingTTLError` before anything is sent
 - `report`: send it and log once per use case and command in each process
 
@@ -214,8 +214,7 @@ class RedisClient:
 
     def _check_ttl(self, commands: Sequence[tuple[CommandInfo, Sequence[Any]]]) -> None:
         """
-        Apply the TTL policy to one unit: a command sent alone, or the queue of
-        a pipeline. Runs before anything is sent.
+        Apply the TTL policy to one unit (either a single command, or whole pipeline)
         """
         check = check_unit(commands)
         metrics = self._metrics
@@ -487,7 +486,7 @@ class RedisClientPipeline:
         """
         client = self._use_case_client
         entry, sent_args = client._prepare(args)
-        # redis-py sends at once after `watch()` and before `multi()`.
+
         if getattr(self, "watching", False) and not getattr(
             self, "explicit_transaction", False
         ):
@@ -682,10 +681,7 @@ class RedisClusterClient(RedisClient, RedisCluster):  # type: ignore
     Multi-key methods behave as the cluster class of the installed redis-py:
     - redis-py 4.x: keys in different slots raise `RedisClusterException`
     - redis-py 3.x: redis-py-cluster 2.x runs most of them as single-key
-      commands, so keys in different slots work without atomicity. Some remove
-      data before they write it (`rpoplpush`, `brpoplpush`, `smove`,
-      `sdiffstore`, `sinterstore`, `sunionstore`, cross-slot `rename`), so
-      a write that the `enforce` policy refuses can lose data
+      commands, so keys in different slots work without atomicity
 
     No transactions: `pipeline(transaction=True)`, `pipeline(shard_hint=...)`
     and `transaction()` raise `UnsupportedCommandError`
