@@ -1,7 +1,6 @@
 import logging
-import time
 import uuid
-from typing import Any, Callable
+from typing import Any
 
 import pytest
 
@@ -37,7 +36,7 @@ def _check(*commands: Command) -> UnitCheck:
 
 
 @pytest.mark.parametrize(
-    "commands,violations",
+    "commands,missing",
     [
         # One command
         ([("SET", "k", "v")], ["SET"]),
@@ -101,15 +100,15 @@ def _check(*commands: Command) -> UnitCheck:
         ),
         # One violation for each command, in order
         ([("SET", "a", "v"), ("GET", "a"), ("INCR", "b")], ["SET", "INCR"]),
-        ([("SET", "a", "v"), ("PERSIST", "b")], ["SET", "PERSIST"]),
+        ([("SET", "a", "v"), ("PERSIST", "b")], ["SET"]),
     ],
 )
-def test_violations(commands: list[Command], violations: list[str]) -> None:
-    assert _check(*commands).violations == violations
+def test_missing(commands: list[Command], missing: list[str]) -> None:
+    assert _check(*commands).missing == missing
 
 
 @pytest.mark.parametrize(
-    "command,refused",
+    "command,removed",
     [
         (("PERSIST", "k"), ["PERSIST"]),
         (("GETEX", "k", "PERSIST"), ["GETEX"]),
@@ -117,51 +116,42 @@ def test_violations(commands: list[Command], violations: list[str]) -> None:
         (("SET", "k", "v"), []),
     ],
 )
-def test_refused(command: Command, refused: list[str]) -> None:
-    assert _check(command).refused == refused
+def test_removed(command: Command, removed: list[str]) -> None:
+    assert _check(command).removed == removed
 
 
-def test_unchecked_scripts() -> None:
+def test_scripts_are_not_checked() -> None:
     names = ["EVAL", "EVALSHA", "FCALL", "EVAL_RO", "EVALSHA_RO", "FCALL_RO"]
-    check = _check(*[(name, "x", 1, "k") for name in names])
-    assert check.unchecked == ["EVAL", "EVALSHA", "FCALL"]
-    assert check.violations == []
+    assert _check(*[(name, "x", 1, "k") for name in names]) == ([], [])
 
 
 @pytest.mark.parametrize(
-    "command,ttls",
+    "expiry,covers",
     [
-        (("SET", "k", "v", "EX", 60), [60]),
-        (("SET", "k", "v", "PX", 1500), [1.5]),
-        (("SETEX", "k", "60", "v"), [60]),
-        (("PSETEX", "k", 1500, "v"), [1.5]),
-        (("GETEX", "k", "EX", 60), [60]),
-        (("EXPIRE", "k", 60), [60]),
-        (("PEXPIRE", "k", 1500), [1.5]),
-        (("RESTORE", "k", 1500, "data"), [1.5]),
-        (("EXPIRE", "k", 0), []),
-        (("EXPIRE", "k", -1), []),
-        (("EXPIRE", "k", "soon"), []),
+        (("SET", "k", "v", "EX", 60), True),
+        (("SET", "k", "v", "PX", 1500), True),
+        (("SET", "k", "v", "EXAT", 2000000000), True),
+        (("SET", "k", "v", "PXAT", 2000000000000), True),
+        (("SETEX", "k", "60", "v"), True),
+        (("PSETEX", "k", 1500, "v"), True),
+        (("GETEX", "k", "EX", 60), True),
+        (("EXPIRE", "k", 60), True),
+        (("EXPIREAT", "k", 2000000000), True),
+        (("PEXPIRE", "k", 1500), True),
+        (("PEXPIREAT", "k", 2000000000000), True),
+        (("RESTORE", "k", 1500, "data", "REPLACE"), True),
+        (("RESTORE", "k", 2000000000000, "data", "REPLACE", "ABSTTL"), True),
+        # No time left deletes the key
+        (("EXPIRE", "k", 0), True),
+        (("EXPIRE", "k", -1), True),
+        # The server refuses these
+        (("EXPIRE", "k", "soon"), False),
+        (("SET", "k", "v", "EX"), False),
     ],
 )
-def test_ttls(command: Command, ttls: list[float]) -> None:
-    assert _check(command).ttls == ttls
-
-
-@pytest.mark.parametrize(
-    "command",
-    [
-        lambda at: ("SET", "k", "v", "EXAT", at),
-        lambda at: ("SET", "k", "v", "PXAT", at * 1000),
-        lambda at: ("EXPIREAT", "k", at),
-        lambda at: ("PEXPIREAT", "k", at * 1000),
-        lambda at: ("RESTORE", "k", at * 1000, "data", "ABSTTL"),
-    ],
-    ids=["set-exat", "set-pxat", "expireat", "pexpireat", "restore-absttl"],
-)
-def test_absolute_ttls(command: Callable[[int], Command]) -> None:
-    [seconds] = _check(command(int(time.time()) + 1000)).ttls
-    assert seconds == pytest.approx(1000, abs=5)
+def test_expiry_covers_an_earlier_write(expiry: Command, covers: bool) -> None:
+    missing = _check(("HSET", "k", "f", "v"), expiry).missing
+    assert missing == ([] if covers else ["HSET"])
 
 
 # The policies, through the client.
@@ -316,32 +306,13 @@ def test_persist_is_always_refused(
     assert len(metrics.calls) == 3
 
 
-def test_scripts_pass_and_count_as_unchecked(
-    kind: str, metrics: RecordingMetrics
-) -> None:
+def test_scripts_pass_unchecked(kind: str, metrics: RecordingMetrics) -> None:
     c = _client(kind, "enforce", metrics)
     _flush_scripts("single" if kind == "single" else "cluster")
     script = c.register_script("return redis.call('set', KEYS[1], 'v')")
     assert script(keys=["k"])
     assert script(keys=["k"])
-    # The first call falls back from `EVALSHA` to `EVAL`.
-    assert _ttl_calls(metrics) == [
-        ("unchecked", 1, {"use_case": "uc", "command": name})
-        for name in ("EVALSHA", "EVAL", "EVALSHA")
-    ]
-
-
-def test_seconds_of_the_ttls_set(kind: str, metrics: RecordingMetrics) -> None:
-    c = _client(kind, "enforce", metrics)
-    assert c.set("k", "v", ex=60)
-    pipe = c.pipeline()
-    pipe.hset("h", "f", "v")
-    pipe.expire("h", 30)
-    pipe.execute()
-    assert _ttl_calls(metrics) == [
-        ("seconds", 60, {"use_case": "uc"}),
-        ("seconds", 30, {"use_case": "uc"}),
-    ]
+    assert _ttl_calls(metrics) == []
 
 
 def test_lock_needs_a_timeout(kind: str, metrics: RecordingMetrics) -> None:
@@ -368,8 +339,6 @@ def test_uptime_ranking_pattern_is_a_violation(metrics: RecordingMetrics) -> Non
     assert _ttl_calls(metrics) == [
         _violation("ZINCRBY", "report"),
         _violation("ZINCRBY", "report"),
-        ("seconds", 60, {"use_case": "uc"}),
-        ("seconds", 60, {"use_case": "uc"}),
     ]
 
 
