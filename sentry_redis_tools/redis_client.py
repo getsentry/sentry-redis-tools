@@ -18,6 +18,8 @@ from __future__ import annotations
 import functools
 import hashlib
 import threading
+import time
+from collections import Counter
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -55,6 +57,7 @@ from sentry_redis_tools.errors import (
     UnsupportedCommandError,
 )
 from sentry_redis_tools.failover_redis import FailoverRedis
+from sentry_redis_tools.metrics import Metrics
 from sentry_redis_tools.retrying_cluster import RetryingRedisCluster
 
 try:
@@ -118,7 +121,12 @@ class _Backing:
 
 # Attributes that `RedisClient.__init__` sets. `__getattr__` never forwards
 # them, so a client that was not initialized does not build a backing client.
-_OWN_ATTRIBUTES: frozenset[str] = frozenset(["use_case", "cluster_name", "_backing"])
+_OWN_ATTRIBUTES: frozenset[str] = frozenset(
+    ["use_case", "cluster_name", "_backing", "_metrics"]
+)
+
+# Tag for metrics associated with a pipeline
+_PIPELINE_COMMAND = "PIPELINE"
 
 
 class RedisClient:
@@ -132,18 +140,22 @@ class RedisClient:
     use_case: str
     cluster_name: str
     _pipeline_class: type[RedisClientPipeline]
+    _kind: str  # for metrics only
 
     def __init__(
         self,
         use_case: str,
         cluster_name: str,
         backing: _Backing,
+        *,
+        metrics: Optional[Metrics] = None,
     ) -> None:
         # redis-py `__init__` not called on purpose: it makes a connection
         # pool, and the 4.x `RedisCluster` connects
         self.use_case = use_case
         self.cluster_name = cluster_name
         self._backing = backing
+        self._metrics = metrics  # None means nothing gets recorded
 
     def __getattr__(self, name: str) -> Any:
         # Disable attribute forwarding so we don't end up doing stuff like copying
@@ -177,8 +189,68 @@ class RedisClient:
         Check the command and send it to the backing client.
         """
         entry, args = self._prepare(args)
-        reply = self._backing.get().execute_command(*args, **kwargs)
+        reply = self._send(entry, args, kwargs)
         return self._strip_reply(entry, reply)
+
+    def _send(
+        self, entry: CommandInfo, args: tuple[Any, ...], kwargs: Mapping[str, Any]
+    ) -> Any:
+        """
+        Send one command to the backing client and record its metrics.
+        """
+        metrics = self._metrics
+        if metrics is None:
+            return self._backing.get().execute_command(*args, **kwargs)
+        start = time.monotonic()
+        try:
+            reply = self._backing.get().execute_command(*args, **kwargs)
+        except Exception as e:
+            self._record_command(metrics, entry.name, time.monotonic() - start, e)
+            raise
+        self._record_command(metrics, entry.name, time.monotonic() - start, None)
+        return reply
+
+    def _record_command(
+        self,
+        metrics: Metrics,
+        name: str,
+        duration: float,
+        error: Optional[Exception],
+    ) -> None:
+        """
+        Record one command (not in a pipeline queue)
+        """
+        metrics.increment(
+            "redis.client.command", tags=self._command_tags(name, pipeline=False)
+        )
+        if error is not None:
+            self._record_error(metrics, name, error)
+        metrics.timing("redis.client.duration", duration, tags=self._unit_tags(name))
+
+    def _unit_tags(self, command: str) -> dict[str, str]:
+        return {
+            "use_case": self.use_case,
+            "cluster": self.cluster_name,
+            "kind": self._kind,
+            "command": command,
+        }
+
+    def _command_tags(self, command: str, pipeline: bool) -> dict[str, str]:
+        return {
+            **self._unit_tags(command),
+            "pipeline": "true" if pipeline else "false",
+        }
+
+    def _record_error(self, metrics: Metrics, command: str, error: Exception) -> None:
+        metrics.increment(
+            "redis.client.error",
+            tags={
+                "use_case": self.use_case,
+                "cluster": self.cluster_name,
+                "command": command,
+                "error": type(error).__name__,
+            },
+        )
 
     def _prepare(self, args: Sequence[Any]) -> tuple[CommandInfo, tuple[Any, ...]]:
         """
@@ -210,7 +282,37 @@ class RedisClient:
         """
         Hook called when a pipeline is executed
         """
-        return send()
+        metrics = self._metrics
+        if metrics is None:
+            return send()
+        unit = "MULTI" if transaction else _PIPELINE_COMMAND
+        # one call per command name; helps with pipelines with tons of commands in them
+        counts = Counter(command.entry.name for command in commands)
+        for name, count in counts.items():
+            metrics.increment(
+                "redis.client.command",
+                count,
+                tags=self._command_tags(name, pipeline=True),
+            )
+        start = time.monotonic()
+        try:
+            replies = send()
+        except Exception as e:
+            self._record_error(metrics, unit, e)
+            metrics.timing(
+                "redis.client.duration",
+                time.monotonic() - start,
+                tags=self._unit_tags(unit),
+            )
+            raise
+        duration = time.monotonic() - start
+        # With `raise_on_error=False`, a failed command gives its exception
+        # as its reply.
+        for command, reply in zip(commands, replies):
+            if isinstance(reply, Exception):
+                self._record_error(metrics, command.entry.name, reply)
+        metrics.timing("redis.client.duration", duration, tags=self._unit_tags(unit))
+        return replies
 
     def register_script(self, script: Union[str, bytes]) -> RedisClientScript:
         """
@@ -314,14 +416,22 @@ class RedisClientPipeline:
     def execute_command(self, *args: Any, **kwargs: Any) -> Any:
         """
         Check the command, add the key prefix, and queue the command.
-
         """
         client = self._use_case_client
         entry, sent_args = client._prepare(args)
-        result = super().execute_command(*sent_args, **kwargs)  # type: ignore[misc]
+        metrics = client._metrics
+        start = time.monotonic()
+        try:
+            result = super().execute_command(*sent_args, **kwargs)  # type: ignore[misc]
+        except Exception as e:
+            if metrics is not None:
+                client._record_command(metrics, entry.name, time.monotonic() - start, e)
+            raise
         if result is self:
             self._use_case_queue.append(QueuedCommand(entry, tuple(args), sent_args))
             return self
+        if metrics is not None:
+            client._record_command(metrics, entry.name, time.monotonic() - start, None)
         return client._strip_reply(entry, result)
 
     def _send_queue(self, raise_on_error: bool) -> list[Any]:
@@ -334,6 +444,9 @@ class RedisClientPipeline:
         reply.
         """
         queue = self._use_case_queue
+        if not queue and not getattr(self, "watching", False):
+            # don't send metrics for empty pipelines
+            return self._send_queue(raise_on_error)
         transaction = self._use_case_transaction or bool(
             getattr(self, "explicit_transaction", False)
         )
@@ -485,6 +598,7 @@ class StrictRedisClient(RedisClient, StrictRedis):  # type: ignore
     """
 
     _pipeline_class = StrictRedisClientPipeline
+    _kind = "single"
 
 
 class RedisClusterClient(RedisClient, RedisCluster):  # type: ignore
@@ -501,6 +615,7 @@ class RedisClusterClient(RedisClient, RedisCluster):  # type: ignore
     """
 
     _pipeline_class = RedisClusterClientPipeline
+    _kind = "cluster"
 
     # redis-py-cluster's `pfcount` calls `super(self.__class__, self)`, which
     # loops forever in a subclass. On 4.x this is the same method.
@@ -691,7 +806,9 @@ def get_client(use_case: str, *, decode_responses: bool = True) -> RedisClient:
         backing = _get_backing(cluster_name, cluster, decode_responses)
         if isinstance(cluster, RedisClusterConfig):
             if cluster.key_prefix is None:
-                client = RedisClusterClient(name, cluster_name, backing)
+                client = RedisClusterClient(
+                    name, cluster_name, backing, metrics=state.metrics
+                )
             else:
                 # only tests set a key_prefix
                 from sentry_redis_tools.prefixed_client import (
@@ -699,9 +816,15 @@ def get_client(use_case: str, *, decode_responses: bool = True) -> RedisClient:
                 )
 
                 client = PrefixedRedisClusterClient(
-                    name, cluster_name, backing, key_prefix=cluster.key_prefix
+                    name,
+                    cluster_name,
+                    backing,
+                    key_prefix=cluster.key_prefix,
+                    metrics=state.metrics,
                 )
         else:
-            client = StrictRedisClient(name, cluster_name, backing)
+            client = StrictRedisClient(
+                name, cluster_name, backing, metrics=state.metrics
+            )
         _clients[key] = client
         return client

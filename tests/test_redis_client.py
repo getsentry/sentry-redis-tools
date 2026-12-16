@@ -9,7 +9,7 @@ from unittest import mock
 import pytest
 import redis
 from redis.exceptions import ConnectionError as RedisConnectionError
-from redis.exceptions import ResponseError, WatchError
+from redis.exceptions import NoScriptError, ResponseError, WatchError
 from redis.lock import Lock
 
 from sentry_redis_tools import (
@@ -29,8 +29,10 @@ from sentry_redis_tools import (
 from sentry_redis_tools import config as config_module
 from sentry_redis_tools import redis_client as redis_client_module
 from sentry_redis_tools.prefixed_client import PrefixedRedisClusterClient
+from sentry_redis_tools.metrics import Metrics
 from sentry_redis_tools.redis_client import QueuedCommand
 from tests.conftest import initialize_redis_cluster
+from tests.recording_metrics import MetricCall, RecordingMetrics
 
 try:
     from redis.commands.core import Script
@@ -1141,3 +1143,379 @@ def test_key_prefix_on_the_lock_key(prefixed: Case) -> None:
         assert plain.get(f"{PREFIX}lk") is not None
         assert plain.get("lk") is None
     assert plain.get(f"{PREFIX}lk") is None
+
+
+# Metrics.
+
+METRICS_CLUSTER = "main"
+
+
+def _recorded(kind: str, metrics: Metrics) -> RedisClient:
+    _flush(kind)
+    cluster = SINGLE if kind == "single" else CLUSTER
+    set_config(
+        {"routes": {"uc": METRICS_CLUSTER}, "clusters": {METRICS_CLUSTER: cluster}},
+        metrics=metrics,
+    )
+    return get_client("uc")
+
+
+@pytest.fixture
+def metrics() -> RecordingMetrics:
+    return RecordingMetrics()
+
+
+@pytest.fixture(params=["single", "cluster"])
+def recorded(
+    request: pytest.FixtureRequest, metrics: RecordingMetrics
+) -> tuple[str, RedisClient]:
+    return request.param, _recorded(request.param, metrics)
+
+
+@pytest.fixture
+def recorded_single(metrics: RecordingMetrics) -> RedisClient:
+    return _recorded("single", metrics)
+
+
+def _calls(metrics: RecordingMetrics) -> list[tuple[str, str, dict[str, str]]]:
+    """
+    The calls without their values. Counters count 1, and timings are
+    seconds.
+    """
+    for call in metrics.calls:
+        if call.type == "timing":
+            assert isinstance(call.value, float)
+            assert call.value >= 0
+        else:
+            assert call.value == 1
+    return [(call.type, call.name, call.tags) for call in metrics.calls]
+
+
+def _command(
+    kind: str, command: str, pipeline: bool = False
+) -> tuple[str, str, dict[str, str]]:
+    tags = {
+        "use_case": "uc",
+        "cluster": METRICS_CLUSTER,
+        "kind": kind,
+        "command": command,
+        "pipeline": "true" if pipeline else "false",
+    }
+    return ("increment", "redis.client.command", tags)
+
+
+def _duration(kind: str, command: str) -> tuple[str, str, dict[str, str]]:
+    tags = {
+        "use_case": "uc",
+        "cluster": METRICS_CLUSTER,
+        "kind": kind,
+        "command": command,
+    }
+    return ("timing", "redis.client.duration", tags)
+
+
+def _error(command: str, error: str) -> tuple[str, str, dict[str, str]]:
+    tags = {
+        "use_case": "uc",
+        "cluster": METRICS_CLUSTER,
+        "command": command,
+        "error": error,
+    }
+    return ("increment", "redis.client.error", tags)
+
+
+def test_metrics_of_one_command(
+    recorded: tuple[str, RedisClient], metrics: RecordingMetrics
+) -> None:
+    kind, c = recorded
+    assert c.set("k", "v", ex=60)
+    assert _calls(metrics) == [_command(kind, "SET"), _duration(kind, "SET")]
+
+
+@pytest.mark.parametrize(
+    "kind,transaction,unit",
+    [
+        ("single", False, "PIPELINE"),
+        ("single", True, "MULTI"),
+        ("cluster", False, "PIPELINE"),
+    ],
+    ids=["single", "single-transaction", "cluster"],
+)
+def test_metrics_of_one_pipeline(
+    metrics: RecordingMetrics, kind: str, transaction: bool, unit: str
+) -> None:
+    c = _recorded(kind, metrics)
+    pipe = c.pipeline(transaction=transaction)
+    pipe.set("k", "v").get("k")
+    assert metrics.calls == []
+    assert pipe.execute() == [True, "v"]
+    assert _calls(metrics) == [
+        _command(kind, "SET", pipeline=True),
+        _command(kind, "GET", pipeline=True),
+        _duration(kind, unit),
+    ]
+
+
+def test_pipeline_counts_each_command_name_once(
+    recorded: tuple[str, RedisClient], metrics: RecordingMetrics
+) -> None:
+    kind, c = recorded
+    pipe = c.pipeline(transaction=False)
+    pipe.set("a", "1").get("a").set("b", "2").set("c", "3")
+    assert pipe.execute() == [True, "1", True, True]
+    counts = [call for call in metrics.calls if call.type == "increment"]
+    assert [(call.name, call.value, call.tags) for call in counts] == [
+        ("redis.client.command", 3, _command(kind, "SET", pipeline=True)[2]),
+        ("redis.client.command", 1, _command(kind, "GET", pipeline=True)[2]),
+    ]
+
+
+def test_metrics_of_a_reset_pipeline(
+    recorded: tuple[str, RedisClient], metrics: RecordingMetrics
+) -> None:
+    _, c = recorded
+    pipe = c.pipeline(transaction=False)
+    pipe.set("k", "v")
+    pipe.reset()
+    assert pipe.execute() == []
+    assert metrics.calls == []
+
+
+def test_metrics_of_a_command_error(
+    recorded: tuple[str, RedisClient],
+    metrics: RecordingMetrics,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    kind, c = recorded
+    error = redis.exceptions.ConnectionError("down")
+
+    def fail(*args: Any, **kwargs: Any) -> Any:
+        raise error
+
+    monkeypatch.setattr(c._backing.get(), "execute_command", fail)
+    with pytest.raises(redis.exceptions.ConnectionError) as raised:
+        c.get("k")
+    assert raised.value is error
+    assert _calls(metrics) == [
+        _command(kind, "GET"),
+        _error("GET", "ConnectionError"),
+        _duration(kind, "GET"),
+    ]
+
+
+@pytest.mark.parametrize(
+    "kind,transaction,unit",
+    [
+        ("single", False, "PIPELINE"),
+        ("single", True, "MULTI"),
+        ("cluster", False, "PIPELINE"),
+    ],
+    ids=["single", "single-transaction", "cluster"],
+)
+def test_metrics_of_a_pipeline_error(
+    metrics: RecordingMetrics,
+    monkeypatch: pytest.MonkeyPatch,
+    kind: str,
+    transaction: bool,
+    unit: str,
+) -> None:
+    c = _recorded(kind, metrics)
+    error = redis.exceptions.ConnectionError("down")
+
+    def fail(*args: Any, **kwargs: Any) -> Any:
+        raise error
+
+    pipe = c.pipeline(transaction=transaction)
+    pipe.get("k")
+    monkeypatch.setattr(type(pipe)._backing_class, "execute", fail)
+    with pytest.raises(redis.exceptions.ConnectionError) as raised:
+        pipe.execute()
+    assert raised.value is error
+    assert _calls(metrics) == [
+        _command(kind, "GET", pipeline=True),
+        _error(unit, "ConnectionError"),
+        _duration(kind, unit),
+    ]
+
+
+def test_metrics_of_an_error_reply(
+    recorded_single: RedisClient, metrics: RecordingMetrics
+) -> None:
+    pipe = recorded_single.pipeline(transaction=False)
+    # redis-py `incr` sends `INCRBY`.
+    pipe.set("s", "v").execute_command("INCR", "s")
+    [ok, reply] = pipe.execute(raise_on_error=False)
+    assert ok is True
+    assert isinstance(reply, ResponseError)
+    assert _calls(metrics) == [
+        _command("single", "SET", pipeline=True),
+        _command("single", "INCR", pipeline=True),
+        _error("INCR", "ResponseError"),
+        _duration("single", "PIPELINE"),
+    ]
+
+
+def test_metrics_of_a_server_error(
+    recorded: tuple[str, RedisClient], metrics: RecordingMetrics
+) -> None:
+    kind, c = recorded
+    c.set("s", "v")
+    with pytest.raises(ResponseError):
+        c.lpush("s", "x")
+    assert _calls(metrics)[2:] == [
+        _command(kind, "LPUSH"),
+        _error("LPUSH", "ResponseError"),
+        _duration(kind, "LPUSH"),
+    ]
+
+
+def test_metrics_of_an_empty_pipeline(
+    recorded: tuple[str, RedisClient], metrics: RecordingMetrics
+) -> None:
+    _, c = recorded
+    assert c.pipeline(transaction=False).execute() == []
+    pipe = c.pipeline(transaction=False)
+    pipe.get("k")
+    pipe.execute()
+    metrics.calls.clear()
+    # The backing pipeline exists now, and its queue is empty.
+    assert pipe.execute() == []
+    assert metrics.calls == []
+
+
+def test_metrics_of_an_empty_transaction_after_watch(
+    recorded_single: RedisClient, metrics: RecordingMetrics
+) -> None:
+    pipe = recorded_single.pipeline()
+    pipe.watch("k")
+    _plain("single").set("k", "other")
+    pipe.multi()
+    with pytest.raises(WatchError):
+        pipe.execute()
+    assert _calls(metrics) == [
+        _command("single", "WATCH"),
+        _duration("single", "WATCH"),
+        _error("MULTI", "WatchError"),
+        _duration("single", "MULTI"),
+    ]
+
+
+def test_metrics_of_commands_sent_at_once_after_watch(
+    recorded_single: RedisClient, metrics: RecordingMetrics
+) -> None:
+    recorded_single.set("{u}a", "1")
+    metrics.calls.clear()
+    with recorded_single.pipeline() as pipe:
+        pipe.watch("{u}a")
+        assert pipe.get("{u}a") == "1"
+        assert pipe.mget("a", "b") == [None, None]
+        pipe.multi()
+        pipe.set("{u}a", "2")
+        assert pipe.execute() == [True]
+    assert _calls(metrics) == [
+        _command("single", "WATCH"),
+        _duration("single", "WATCH"),
+        _command("single", "GET"),
+        _duration("single", "GET"),
+        _command("single", "MGET"),
+        _duration("single", "MGET"),
+        _command("single", "SET", pipeline=True),
+        _duration("single", "MULTI"),
+    ]
+
+
+def test_metrics_skip_refused_commands(
+    recorded: tuple[str, RedisClient], metrics: RecordingMetrics
+) -> None:
+    _, c = recorded
+    with pytest.raises(UnsupportedCommandError):
+        c.execute_command("FLUSHDB")
+    with pytest.raises(UnsupportedCommandError):
+        c.pipeline().execute_command("FLUSHDB")
+    assert metrics.calls == []
+
+
+def test_metrics_of_a_registered_script(
+    recorded_single: RedisClient, metrics: RecordingMetrics
+) -> None:
+    script = recorded_single.register_script("return 1")
+    _flush_scripts("single")
+    assert script(keys=["a", "b"]) == 1
+    # `EVALSHA` fails with `NOSCRIPT`, then `EVAL` runs.
+    assert _calls(metrics) == [
+        _command("single", "EVALSHA"),
+        _error("EVALSHA", NoScriptError.__name__),
+        _duration("single", "EVALSHA"),
+        _command("single", "EVAL"),
+        _duration("single", "EVAL"),
+    ]
+    metrics.calls.clear()
+    assert script(keys=["a", "b"]) == 1
+    assert _calls(metrics) == [
+        _command("single", "EVALSHA"),
+        _duration("single", "EVALSHA"),
+    ]
+
+
+def test_cluster_split_helpers_count_each_command(
+    metrics: RecordingMetrics,
+) -> None:
+    c = _recorded("cluster", metrics)
+    assert c.exists(*CROSS_SLOT_KEYS) == 0
+    assert _calls(metrics) == [
+        item
+        for _ in CROSS_SLOT_KEYS
+        for item in (_command("cluster", "EXISTS"), _duration("cluster", "EXISTS"))
+    ]
+
+
+def test_metrics_of_a_key_prefix_client(metrics: RecordingMetrics) -> None:
+    _flush("cluster")
+    cluster = {**CLUSTER, "key_prefix": PREFIX}
+    set_config(
+        {"clusters": {METRICS_CLUSTER: cluster}, "routes": {"uc": METRICS_CLUSTER}},
+        metrics=metrics,
+    )
+    c = get_client("uc")
+    assert type(c) is PrefixedRedisClusterClient
+    assert c.set("k", "v")
+    assert _calls(metrics) == [_command("cluster", "SET"), _duration("cluster", "SET")]
+
+
+def test_no_metrics_backend(metrics: RecordingMetrics) -> None:
+    _recorded("single", metrics).get("k")
+    before = list(metrics.calls)
+    _flush("single")
+    set_config({"clusters": {"default": SINGLE}})
+    c = get_client("uc")
+    assert c.set("k", "v")
+    pipe = c.pipeline()
+    pipe.get("k").mget("a", "b")
+    assert pipe.execute() == ["v", [None, None]]
+    with pytest.raises(ResponseError):
+        c.incr("k")
+    assert c.register_script("return 1")(keys=["a", "b"]) == 1
+    lock = c.lock("lk", timeout=10)
+    assert lock.acquire(blocking=False)
+    lock.release()
+    assert metrics.calls == before
+
+
+def test_client_keeps_its_metrics_backend(metrics: RecordingMetrics) -> None:
+    c = _recorded("single", metrics)
+    set_config({"clusters": {"default": SINGLE}}, metrics=RecordingMetrics())
+    c.get("k")
+    assert _calls(metrics) == [_command("single", "GET"), _duration("single", "GET")]
+
+
+def test_recording_metrics() -> None:
+    metrics = RecordingMetrics()
+    assert isinstance(metrics, Metrics)
+    metrics.increment("a")
+    metrics.gauge("b", 2.5, tags={"t": "x"})
+    metrics.timing("c", 3)
+    assert metrics.calls == [
+        MetricCall("increment", "a", 1, {}),
+        MetricCall("gauge", "b", 2.5, {"t": "x"}),
+        MetricCall("timing", "c", 3, {}),
+    ]
