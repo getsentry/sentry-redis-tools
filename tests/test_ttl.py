@@ -14,7 +14,7 @@ from sentry_redis_tools import (
 from sentry_redis_tools import config as config_module
 from sentry_redis_tools.commands import lookup_command
 from sentry_redis_tools.config import TtlPolicy
-from sentry_redis_tools.ttl import UnitCheck, check_unit
+from sentry_redis_tools.ttl import UnitCheck, Violation, check_unit
 from tests.recording_metrics import RecordingMetrics
 from tests.test_redis_client import (
     CLUSTER,
@@ -33,6 +33,10 @@ Command = tuple[Any, ...]
 
 def _check(*commands: Command) -> UnitCheck:
     return check_unit([(lookup_command(args), args) for args in commands])
+
+
+def _commands(violations: list[Violation]) -> list[str]:
+    return [violation.command for violation in violations]
 
 
 @pytest.mark.parametrize(
@@ -107,7 +111,7 @@ def _check(*commands: Command) -> UnitCheck:
     ],
 )
 def test_missing(commands: list[Command], missing: list[str]) -> None:
-    assert _check(*commands).missing == missing
+    assert _commands(_check(*commands).missing) == missing
 
 
 @pytest.mark.parametrize(
@@ -120,7 +124,7 @@ def test_missing(commands: list[Command], missing: list[str]) -> None:
     ],
 )
 def test_removed(command: Command, removed: list[str]) -> None:
-    assert _check(command).removed == removed
+    assert _commands(_check(command).removed) == removed
 
 
 def test_scripts_are_not_checked() -> None:
@@ -175,7 +179,27 @@ def test_scripts_are_not_checked() -> None:
 )
 def test_expiry_covers_an_earlier_write(expiry: Command, covers: bool) -> None:
     missing = _check(("HSET", "k", "f", "v"), expiry).missing
-    assert missing == ([] if covers else ["HSET"])
+    assert _commands(missing) == ([] if covers else ["HSET"])
+
+
+@pytest.mark.parametrize(
+    "commands,missing,removed",
+    [
+        ([("SET", "k", "v")], [Violation("SET", "k")], []),
+        ([("SET", b"k", "v")], [Violation("SET", "k")], []),
+        # The first key with no TTL, not the first key
+        (
+            [("MSET", "a", "1", "b", "2"), ("EXPIRE", "a", 60)],
+            [Violation("MSET", "b")],
+            [],
+        ),
+        ([("PERSIST", "k")], [], [Violation("PERSIST", "k")]),
+    ],
+)
+def test_violation_keys(
+    commands: list[Command], missing: list[Violation], removed: list[Violation]
+) -> None:
+    assert _check(*commands) == UnitCheck(removed, missing)
 
 
 # The policies, through the client.
@@ -243,13 +267,16 @@ def _names(metrics: RecordingMetrics) -> list[str]:
 
 
 def test_enforce_refuses_before_the_send(kind: str, metrics: RecordingMetrics) -> None:
-    c = _client(kind, "enforce", metrics)
+    c = _client(kind, TtlPolicy.ENFORCE, metrics)
     with pytest.raises(MissingTTLError) as raised:
         c.set("secret", "v")
-    assert "'uc'" in str(raised.value) and "SET" in str(raised.value)
-    assert "secret" not in str(raised.value)
+    # The key as sent, with the prefix of a prefixed client
+    key = f"{PREFIX}secret" if kind == "prefixed" else "secret"
+    assert str(raised.value) == (
+        f"use case 'uc': SET (key {key!r}) would leave a key with no TTL"
+    )
     assert _server_ttl(kind, "secret") == -2
-    assert _ttl_calls(metrics) == [_violation("SET", "enforce")]
+    assert _ttl_calls(metrics) == [_violation("SET", TtlPolicy.ENFORCE)]
     assert _names(metrics) == ["redis.client.ttl.violation"]
 
 
@@ -261,25 +288,25 @@ def test_report_sends_counts_and_logs_once(
     with caplog.at_level(logging.WARNING, logger="sentry_redis_tools"):
         for _ in range(2):
             # A new config does not log again.
-            c = _client(kind, "report", metrics, use_case)
+            c = _client(kind, TtlPolicy.REPORT, metrics, use_case)
             assert c.set("secret", "v")
             assert c.set("secret", "v")
         assert c.rpush("list", "v")
     assert _server_ttl(kind, "secret") == -1
-    assert _ttl_calls(metrics) == [_violation("SET", "report", use_case)] * 4 + [
-        _violation("RPUSH", "report", use_case)
-    ]
+    assert _ttl_calls(metrics) == [
+        _violation("SET", TtlPolicy.REPORT, use_case)
+    ] * 4 + [_violation("RPUSH", TtlPolicy.REPORT, use_case)]
     messages = [record.getMessage() for record in caplog.records]
     assert len(messages) == 2
     assert use_case in messages[0] and "SET" in messages[0]
-    assert "secret" not in messages[0]
+    assert "secret'" in messages[0]
     assert "RPUSH" in messages[1]
 
 
 def test_enforce_checks_a_pipeline_as_one_unit(
     kind: str, metrics: RecordingMetrics
 ) -> None:
-    c = _client(kind, "enforce", metrics)
+    c = _client(kind, TtlPolicy.ENFORCE, metrics)
     with pytest.raises(MissingTTLError):
         c.hset("h", "f", "v")
 
@@ -303,12 +330,16 @@ def test_enforce_checks_a_pipeline_as_one_unit(
     # redis-py `incr` sends `INCRBY`.
     assert (
         _ttl_calls(metrics)
-        == [_violation("HSET", "enforce"), _violation("INCRBY", "enforce")] * 2
+        == [
+            _violation("HSET", TtlPolicy.ENFORCE),
+            _violation("INCRBY", TtlPolicy.ENFORCE),
+        ]
+        * 2
     )
     assert len(metrics.calls) == 4
 
 
-@pytest.mark.parametrize("policy", ["enforce", "report"])
+@pytest.mark.parametrize("policy", [TtlPolicy.ENFORCE, TtlPolicy.REPORT])
 def test_persist_is_always_refused(
     kind: str, policy: TtlPolicy, metrics: RecordingMetrics
 ) -> None:
@@ -331,7 +362,7 @@ def test_persist_is_always_refused(
 
 
 def test_scripts_pass_unchecked(kind: str, metrics: RecordingMetrics) -> None:
-    c = _client(kind, "enforce", metrics)
+    c = _client(kind, TtlPolicy.ENFORCE, metrics)
     _flush_scripts("single" if kind == "single" else "cluster")
     script = c.register_script("return redis.call('set', KEYS[1], 'v')")
     assert script(keys=["k"])
@@ -340,7 +371,7 @@ def test_scripts_pass_unchecked(kind: str, metrics: RecordingMetrics) -> None:
 
 
 def test_lock_needs_a_timeout(kind: str, metrics: RecordingMetrics) -> None:
-    c = _client(kind, "enforce", metrics)
+    c = _client(kind, TtlPolicy.ENFORCE, metrics)
     with c.lock("lk", timeout=10):
         pass
     with pytest.raises(MissingTTLError):
@@ -351,7 +382,7 @@ def test_lock_needs_a_timeout(kind: str, metrics: RecordingMetrics) -> None:
 def test_uptime_ranking_pattern_is_a_violation(metrics: RecordingMetrics) -> None:
     # sentry `src/sentry/uptime/autodetect/ranking.py` sets the expiry in a
     # second pipeline.
-    c = _client("cluster", "report", metrics)
+    c = _client("cluster", TtlPolicy.REPORT, metrics)
     pipe = c.pipeline()
     pipe.zincrby("projects", 1, "p1")
     pipe.zincrby("urls", 1, "https://sentry.io")
@@ -361,12 +392,15 @@ def test_uptime_ranking_pattern_is_a_violation(metrics: RecordingMetrics) -> Non
     pipe.expire("urls", 60)
     pipe.execute()
     assert _ttl_calls(metrics) == [
-        _violation("ZINCRBY", "report"),
-        _violation("ZINCRBY", "report"),
+        _violation("ZINCRBY", TtlPolicy.REPORT),
+        _violation("ZINCRBY", TtlPolicy.REPORT),
     ]
 
 
-@pytest.mark.parametrize("policy,other", [("enforce", "report"), ("report", "enforce")])
+@pytest.mark.parametrize(
+    "policy,other",
+    [(TtlPolicy.ENFORCE, TtlPolicy.REPORT), (TtlPolicy.REPORT, TtlPolicy.ENFORCE)],
+)
 def test_policy_override_of_one_use_case(policy: TtlPolicy, other: TtlPolicy) -> None:
     _flush("single")
     set_config(
@@ -375,7 +409,7 @@ def test_policy_override_of_one_use_case(policy: TtlPolicy, other: TtlPolicy) ->
         ttl_policy_overrides={"special": other},
     )
     refused, passes = "special", "plain"
-    if policy == "enforce":
+    if policy == TtlPolicy.ENFORCE:
         refused, passes = passes, refused
     with pytest.raises(MissingTTLError):
         get_client(refused).set("k", "v")
@@ -387,7 +421,9 @@ def test_override_config_changes_the_policy_in_the_block() -> None:
     config = {"clusters": {"default": SINGLE}}
     set_config(config)
     with override_config(
-        config, ttl_policy="report", ttl_policy_overrides={"strict": "enforce"}
+        config,
+        ttl_policy=TtlPolicy.REPORT,
+        ttl_policy_overrides={"strict": TtlPolicy.ENFORCE},
     ):
         assert get_client("uc").set("k", "v")
         with pytest.raises(MissingTTLError):
@@ -399,14 +435,14 @@ def test_override_config_changes_the_policy_in_the_block() -> None:
 def test_enforce_refuses_a_write_before_a_bad_expiry(
     kind: str, metrics: RecordingMetrics
 ) -> None:
-    c = _client(kind, "enforce", metrics)
+    c = _client(kind, TtlPolicy.ENFORCE, metrics)
     pipe = c.pipeline()
     pipe.hset("h", "f", "v")
     pipe.execute_command("EXPIRE", "h", 60.0)
     with pytest.raises(MissingTTLError):
         pipe.execute()
     assert _server_ttl(kind, "h") == -2
-    assert _ttl_calls(metrics) == [_violation("HSET", "enforce")]
+    assert _ttl_calls(metrics) == [_violation("HSET", TtlPolicy.ENFORCE)]
 
 
 @pytest.mark.parametrize(
@@ -423,17 +459,17 @@ def test_report_a_write_before_a_skipped_expiry(
     expiry: Command, metrics: RecordingMetrics
 ) -> None:
     # The server leaves the hash with no TTL, so the check must count it.
-    c = _client("single", "report", metrics)
+    c = _client("single", TtlPolicy.REPORT, metrics)
     pipe = c.pipeline(transaction=False)
     pipe.hset("h", "f", "v")
     pipe.execute_command(*expiry)
     pipe.execute(raise_on_error=False)
     assert _server_ttl("single", "h") == -1
-    assert _ttl_calls(metrics) == [_violation("HSET", "report")]
+    assert _ttl_calls(metrics) == [_violation("HSET", TtlPolicy.REPORT)]
 
 
 def test_enforce_after_watch(metrics: RecordingMetrics) -> None:
-    c = _client("single", "enforce", metrics)
+    c = _client("single", TtlPolicy.ENFORCE, metrics)
     with c.pipeline() as pipe:
         pipe.watch("k")
         with pytest.raises(MissingTTLError):
@@ -449,7 +485,8 @@ def test_enforce_after_watch(metrics: RecordingMetrics) -> None:
 def test_policies_with_no_metrics_backend() -> None:
     _flush("single")
     set_config(
-        {"clusters": {"default": SINGLE}}, ttl_policy_overrides={"loose": "report"}
+        {"clusters": {"default": SINGLE}},
+        ttl_policy_overrides={"loose": TtlPolicy.REPORT},
     )
     with pytest.raises(MissingTTLError):
         get_client("uc").set("k", "v")

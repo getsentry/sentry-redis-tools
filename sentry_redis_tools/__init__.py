@@ -1,4 +1,5 @@
 from sentry_redis_tools.config import (
+    TtlPolicy,
     load_config_file,
     override_config,
     set_config,
@@ -33,6 +34,7 @@ __all__ = [
     "RedisClusterClient",
     "SentryRedisToolsError",
     "StrictRedisClient",
+    "TtlPolicy",
     "UnknownUseCaseError",
     "UnsupportedCommandError",
     "get_client",

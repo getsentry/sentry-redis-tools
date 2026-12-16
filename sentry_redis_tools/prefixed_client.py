@@ -55,7 +55,7 @@ class PrefixedRedisClusterClient(_redis_client.RedisClusterClient):
         *,
         key_prefix: str,
         metrics: Optional[Metrics] = None,
-        ttl_policy: TtlPolicy = "enforce",
+        ttl_policy: TtlPolicy = TtlPolicy.ENFORCE,
     ) -> None:
         super().__init__(
             use_case, cluster_name, backing, metrics=metrics, ttl_policy=ttl_policy

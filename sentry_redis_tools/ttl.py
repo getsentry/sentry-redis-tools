@@ -53,16 +53,25 @@ _SKIPS_A_NEW_KEY: Mapping[str, frozenset[str]] = {
 _NEEDS_A_POSITIVE_EXPIRY = frozenset(["GETEX", "PSETEX", "SET", "SETEX"])
 
 
+class Violation(NamedTuple):
+    """
+    One command that breaks the rule, and the first key it leaves with no TTL
+    """
+
+    command: str
+    key: str
+
+
 class UnitCheck(NamedTuple):
     """
-    The commands of one unit that break the rule, by name, in command order.
+    The commands of one unit that break the rule, in command order.
 
     - `removed`: commands that remove a TTL. No policy lets them through.
     - `missing`: writes that can leave a key with no TTL
     """
 
-    removed: list[str]
-    missing: list[str]
+    removed: list[Violation]
+    missing: list[Violation]
 
 
 def check_unit(commands: Sequence[tuple[CommandInfo, Sequence[object]]]) -> UnitCheck:
@@ -75,16 +84,17 @@ def check_unit(commands: Sequence[tuple[CommandInfo, Sequence[object]]]) -> Unit
         words = normalize_args(args)
         options = _options(entry, words)
         if entry.removes_ttl and (not entry.sets_ttl or "PERSIST" in options):
-            check.removed.append(entry.name)
+            check.removed.append(Violation(entry.name, _key(words[1])))
             continue
         expiry = _expiry(entry, words, options) if entry.sets_ttl else None
         if expiry is not None:
             if _covers_an_earlier_write(entry, expiry, options):
                 expired_later.add(_key(words[1]))
             continue
-        created = {_key(words[i]) for i in created_key_positions(entry, args)}
-        if not created <= expired_later:
-            check.missing.append(entry.name)
+        created = [_key(words[i]) for i in created_key_positions(entry, args)]
+        uncovered = [key for key in created if key not in expired_later]
+        if uncovered:
+            check.missing.append(Violation(entry.name, uncovered[0]))
     for names in check:
         names.reverse()
     return check

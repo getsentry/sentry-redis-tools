@@ -22,6 +22,7 @@ from sentry_redis_tools.config import (
     HostConfig,
     RedisClusterConfig,
     SingleClusterConfig,
+    TtlPolicy,
 )
 from sentry_redis_tools import config as config_module
 from sentry_redis_tools.metrics import DummyMetricsBackend
@@ -121,7 +122,7 @@ def test_set_config_builds_model_with_defaults() -> None:
     )
     assert state.use_cases is None
     assert state.metrics is None
-    assert state.ttl_policy == "enforce"
+    assert state.ttl_policy == TtlPolicy.ENFORCE
     assert dict(state.ttl_policy_overrides) == {}
 
 
@@ -130,14 +131,14 @@ def test_set_config_stores_metrics_and_policy() -> None:
     set_config(
         _valid_config(),
         metrics=metrics,
-        ttl_policy="report",
-        ttl_policy_overrides={"ratelimits": "enforce"},
+        ttl_policy=TtlPolicy.REPORT,
+        ttl_policy_overrides={"ratelimits": TtlPolicy.ENFORCE},
     )
 
     state = _state()
     assert state.metrics is metrics
-    assert state.ttl_policy == "report"
-    assert dict(state.ttl_policy_overrides) == {"ratelimits": "enforce"}
+    assert state.ttl_policy == TtlPolicy.REPORT
+    assert dict(state.ttl_policy_overrides) == {"ratelimits": TtlPolicy.ENFORCE}
 
 
 def test_set_config_keeps_given_fields() -> None:
@@ -451,7 +452,7 @@ def test_policy_override_for_unknown_use_case() -> None:
     problems = _problems(
         _valid_config(),
         use_cases=["ratelimits", "processing"],
-        ttl_policy_overrides={"unknown": "report"},
+        ttl_policy_overrides={"unknown": TtlPolicy.REPORT},
     )
     assert problems == ["ttl_policy_overrides.unknown: use case is not in use_cases"]
 
@@ -501,19 +502,19 @@ def test_use_cases_as_str_enum() -> None:
     set_config(
         _valid_config(),
         use_cases=UseCase,
-        ttl_policy="report",
-        ttl_policy_overrides={UseCase.RATELIMITS: "enforce"},
+        ttl_policy=TtlPolicy.REPORT,
+        ttl_policy_overrides={UseCase.RATELIMITS: TtlPolicy.ENFORCE},
     )
 
     state = _state()
     assert state.use_cases == frozenset(["ratelimits", "processing"])
-    assert dict(state.ttl_policy_overrides) == {"ratelimits": "enforce"}
+    assert dict(state.ttl_policy_overrides) == {"ratelimits": TtlPolicy.ENFORCE}
     assert all(type(name) is str for name in state.use_cases)
     assert all(type(name) is str for name in state.ttl_policy_overrides)
 
 
 def test_failed_set_config_keeps_previous_state() -> None:
-    set_config(_valid_config(), ttl_policy="report")
+    set_config(_valid_config(), ttl_policy=TtlPolicy.REPORT)
     before = config_module._get_state()
 
     with pytest.raises(InvalidConfigError):
@@ -546,8 +547,8 @@ def test_override_config_replaces_and_restores() -> None:
         _valid_config(),
         metrics=metrics,
         use_cases=["ratelimits", "processing"],
-        ttl_policy="report",
-        ttl_policy_overrides={"ratelimits": "enforce"},
+        ttl_policy=TtlPolicy.REPORT,
+        ttl_policy_overrides={"ratelimits": TtlPolicy.ENFORCE},
     )
     before = config_module._get_state()
     override = {"clusters": {"default": {"kind": "single", "host": "other"}}}
@@ -559,26 +560,26 @@ def test_override_config_replaces_and_restores() -> None:
         }
         assert state.metrics is metrics
         assert state.use_cases == frozenset(["ratelimits", "processing"])
-        assert state.ttl_policy == "report"
-        assert dict(state.ttl_policy_overrides) == {"ratelimits": "enforce"}
+        assert state.ttl_policy == TtlPolicy.REPORT
+        assert dict(state.ttl_policy_overrides) == {"ratelimits": TtlPolicy.ENFORCE}
 
     assert config_module._get_state() is before
 
 
 def test_override_config_sets_policy() -> None:
-    set_config(_valid_config(), ttl_policy="enforce")
+    set_config(_valid_config(), ttl_policy=TtlPolicy.ENFORCE)
 
     with override_config(
         _valid_config(),
-        ttl_policy="report",
-        ttl_policy_overrides={"processing": "enforce"},
+        ttl_policy=TtlPolicy.REPORT,
+        ttl_policy_overrides={"processing": TtlPolicy.ENFORCE},
     ):
         state = _state()
-        assert state.ttl_policy == "report"
-        assert dict(state.ttl_policy_overrides) == {"processing": "enforce"}
+        assert state.ttl_policy == TtlPolicy.REPORT
+        assert dict(state.ttl_policy_overrides) == {"processing": TtlPolicy.ENFORCE}
 
     state = _state()
-    assert state.ttl_policy == "enforce"
+    assert state.ttl_policy == TtlPolicy.ENFORCE
     assert dict(state.ttl_policy_overrides) == {}
 
 
@@ -619,7 +620,7 @@ def test_override_config_before_set_config() -> None:
         assert dict(state.config.clusters) == {
             "default": SingleClusterConfig(host="other")
         }
-        assert state.ttl_policy == "enforce"
+        assert state.ttl_policy == TtlPolicy.ENFORCE
         assert dict(state.ttl_policy_overrides) == {}
         assert state.use_cases is None
         assert state.metrics is None

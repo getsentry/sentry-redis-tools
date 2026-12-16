@@ -69,7 +69,7 @@ from sentry_redis_tools.errors import (
 from sentry_redis_tools.failover_redis import FailoverRedis
 from sentry_redis_tools.metrics import Metrics
 from sentry_redis_tools.retrying_cluster import RetryingRedisCluster
-from sentry_redis_tools.ttl import check_unit
+from sentry_redis_tools.ttl import Violation, check_unit
 
 try:
     from redis.exceptions import RedisClusterException
@@ -142,13 +142,26 @@ _OWN_ATTRIBUTES: frozenset[str] = frozenset(
 _PIPELINE_COMMAND = "PIPELINE"
 
 
-@functools.cache
-def _log_violation_once(use_case: str, command: str) -> None:
+# (use case, command) pairs already logged
+_logged_ttl_violations: set[tuple[str, str]] = set()
+_logged_ttl_violations_lock = threading.Lock()
+
+
+def _log_ttl_violation_once(use_case: str, violation: Violation) -> None:
     """
-    Log a TTL violation once per use case and command in each process
+    Log a TTL violation once per use case and command in each process, with the
+    first key seen
     """
+    with _logged_ttl_violations_lock:
+        seen = (use_case, violation.command)
+        if seen in _logged_ttl_violations:
+            return
+        _logged_ttl_violations.add(seen)
     logger.warning(
-        "redis use case %r: %s can leave a key with no TTL", use_case, command
+        "redis use case %r: %s can leave a key with no TTL (key %r)",
+        use_case,
+        violation.command,
+        violation.key,
     )
 
 
@@ -172,7 +185,7 @@ class RedisClient:
         backing: _Backing,
         *,
         metrics: Optional[Metrics] = None,
-        ttl_policy: TtlPolicy = "enforce",
+        ttl_policy: TtlPolicy = TtlPolicy.ENFORCE,
     ) -> None:
         # redis-py `__init__` not called on purpose: it makes a connection
         # pool, and the 4.x `RedisCluster` connects
@@ -180,7 +193,7 @@ class RedisClient:
         self.cluster_name = cluster_name
         self._backing = backing
         self._metrics = metrics  # None means nothing gets recorded
-        self._ttl_policy = ttl_policy
+        self._ttl_policy = TtlPolicy(ttl_policy)
 
     def __getattr__(self, name: str) -> Any:
         # Disable attribute forwarding so we don't end up doing stuff like copying
@@ -226,23 +239,28 @@ class RedisClient:
         violations = check.removed + check.missing
         metrics = self._metrics
         if metrics is not None:
-            for name in violations:
+            for violation in violations:
                 metrics.increment(
                     "redis.client.ttl.violation",
                     tags={
                         "use_case": self.use_case,
-                        "command": name,
-                        "policy": self._ttl_policy,
+                        "command": violation.command,
+                        "policy": self._ttl_policy.value,
                     },
                 )
-        rejected = violations if self._ttl_policy == "enforce" else check.removed
+        rejected = (
+            violations if self._ttl_policy is TtlPolicy.ENFORCE else check.removed
+        )
         if rejected:
-            names = ", ".join(dict.fromkeys(rejected))
-            raise MissingTTLError(
-                f"use case {self.use_case!r}: {names} would leave a key with no TTL"
+            found = ", ".join(
+                f"{violation.command} (key {violation.key!r})"
+                for violation in dict.fromkeys(rejected)
             )
-        for name in check.missing:
-            _log_violation_once(self.use_case, name)
+            raise MissingTTLError(
+                f"use case {self.use_case!r}: {found} would leave a key with no TTL"
+            )
+        for violation in check.missing:
+            _log_ttl_violation_once(self.use_case, violation)
 
     def _send(
         self, entry: CommandInfo, args: tuple[Any, ...], kwargs: Mapping[str, Any]

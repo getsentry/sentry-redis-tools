@@ -67,7 +67,7 @@ def restore_config(monkeypatch: pytest.MonkeyPatch) -> None:
     # Puts the config state back after the test. `override_config` takes the TTL
     # policy from this state, so most tests can write keys with no TTL.
     state = config_module._State(
-        config_module.UseCaseConfig({}, {}), ttl_policy="report"
+        config_module.UseCaseConfig({}, {}), ttl_policy=TtlPolicy.REPORT
     )
     monkeypatch.setattr(config_module, "_state", state)
 
@@ -858,7 +858,7 @@ def test_pipeline_hook_sees_the_queue() -> None:
     with override_config({"clusters": {"default": CLUSTER}}):
         backing = get_client("test")._backing
     client = Recording(
-        "test", "default", backing, key_prefix=PREFIX, ttl_policy="report"
+        "test", "default", backing, key_prefix=PREFIX, ttl_policy=TtlPolicy.REPORT
     )
     pipe = client.pipeline()
     pipe.execute_command("SET", "a", "v")
@@ -1158,7 +1158,7 @@ METRICS_CLUSTER = "main"
 
 
 def _recorded(
-    kind: str, metrics: Metrics, ttl_policy: TtlPolicy = "report"
+    kind: str, metrics: Metrics, ttl_policy: TtlPolicy = TtlPolicy.REPORT
 ) -> RedisClient:
     _flush(kind)
     cluster = SINGLE if kind == "single" else CLUSTER
@@ -1486,7 +1486,7 @@ def test_metrics_of_a_key_prefix_client(metrics: RecordingMetrics) -> None:
     set_config(
         {"clusters": {METRICS_CLUSTER: cluster}, "routes": {"uc": METRICS_CLUSTER}},
         metrics=metrics,
-        ttl_policy="report",
+        ttl_policy=TtlPolicy.REPORT,
     )
     c = get_client("uc")
     assert type(c) is PrefixedRedisClusterClient
@@ -1498,7 +1498,7 @@ def test_no_metrics_backend(metrics: RecordingMetrics) -> None:
     _recorded("single", metrics).get("k")
     before = list(metrics.calls)
     _flush("single")
-    set_config({"clusters": {"default": SINGLE}}, ttl_policy="report")
+    set_config({"clusters": {"default": SINGLE}}, ttl_policy=TtlPolicy.REPORT)
     c = get_client("uc")
     assert c.set("k", "v")
     pipe = c.pipeline()
