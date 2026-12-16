@@ -2,7 +2,7 @@ from setuptools import find_packages, setup
 
 setup(
     name="sentry-redis-tools",
-    version="0.5.3",
+    version="0.6.0",
     author="Sentry",
     author_email="oss@sentry.io",
     license="Apache-2.0",
