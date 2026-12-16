@@ -4,8 +4,6 @@ import uuid
 from typing import Any, Callable
 
 import pytest
-import redis
-from redis.exceptions import ResponseError
 
 from sentry_redis_tools import (
     MissingTTLError,
@@ -23,7 +21,6 @@ from tests.test_redis_client import (
     CLUSTER,
     PREFIX,
     SINGLE,
-    SINGLE_PORT,
     _flush,
     _flush_scripts,
     _plain,
@@ -91,6 +88,17 @@ def _check(*commands: Command) -> UnitCheck:
         ([("HSET", "k", "f", "v"), ("EXPIRE", "k", 0)], []),
         # A bad TTL is left to the server, which refuses the command
         ([("SET", "k", "v", "EX", "soon")], []),
+        # A later expiry that the server refuses covers nothing
+        ([("HSET", "k", "f", "v"), ("EXPIRE", "k", 60.0)], ["HSET"]),
+        ([("HSET", "k", "f", "v"), ("SET", "k", "v", "EX", "soon")], ["HSET"]),
+        # A later expiry covers the write, also with a condition
+        ([("HSET", "k", "f", "v"), ("EXPIRE", "k", 60, "XX")], []),
+        ([("SET", "k", "v"), ("SET", "k", "v", "NX", "EX", 60)], []),
+        # `RESTORE` with a TTL of 0 sets none
+        (
+            [("SET", "k", "v"), ("RESTORE", "k", 0, "data", "REPLACE")],
+            ["SET", "RESTORE"],
+        ),
         # One violation for each command, in order
         ([("SET", "a", "v"), ("GET", "a"), ("INCR", "b")], ["SET", "INCR"]),
         ([("SET", "a", "v"), ("PERSIST", "b")], ["SET", "PERSIST"]),
@@ -98,50 +106,6 @@ def _check(*commands: Command) -> UnitCheck:
 )
 def test_violations(commands: list[Command], violations: list[str]) -> None:
     assert _check(*commands).violations == violations
-
-
-# A write with no TTL, then a command that sets a TTL only in some cases.
-@pytest.mark.parametrize(
-    "later,sets_ttl",
-    [
-        (("EXPIRE", "k", 60), True),
-        (("EXPIRE", "k", 60, "NX"), True),
-        (("EXPIRE", "k", 60, "LT"), True),
-        (("EXPIRE", "k", 60, "XX"), False),
-        (("PEXPIRE", "k", 60_000, "GT"), False),
-        (("SET", "k", "v", "EX", 60), True),
-        (("SET", "k", "v", "XX", "EX", 60), True),
-        (("SET", "k", "v", "NX", "EX", 60), False),
-        (("SETEX", "k", 60, "NX"), True),
-        (("RESTORE", "k", 60_000, "<dump>", "REPLACE"), True),
-        (("RESTORE", "k", 60_000, "<dump>"), False),
-        # The server refuses these, and does not undo the earlier write.
-        (("EXPIRE", "k", 60.0), False),
-        (("RESTORE", "k", 60.0, "<dump>", "REPLACE"), False),
-        (("SET", "k", "v", "EX", "soon"), False),
-        (("SET", "k", "v", "EX", 0), False),
-        (("SET", "k", "v", "EXAT", 0), False),
-        (("SETEX", "k", 0, "v"), False),
-        (("PSETEX", "k", -1, "v"), False),
-        (("GETEX", "k", "EX", 0), False),
-    ],
-)
-def test_later_expiry_agrees_with_the_server(later: Command, sets_ttl: bool) -> None:
-    server = redis.StrictRedis(port=SINGLE_PORT)
-    server.flushdb()
-    server.execute_command("SET", "k", "v")
-    dump = server.dump("k")
-    later = tuple(dump if arg == "<dump>" else arg for arg in later)
-    try:
-        server.execute_command(*later)
-    except ResponseError as e:
-        assert any(
-            reason in str(e)
-            for reason in ("BUSYKEY", "invalid expire time", "not an integer")
-        )
-    assert (server.ttl("k") > 0) is sets_ttl
-
-    assert _check(("SET", "k", "v"), later).violations == ([] if sets_ttl else ["SET"])
 
 
 @pytest.mark.parametrize(

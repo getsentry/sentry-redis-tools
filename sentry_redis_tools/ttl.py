@@ -71,14 +71,6 @@ class UnitCheck(NamedTuple):
     ttls: list[float]
 
 
-class _Expiry(NamedTuple):
-    # None when the value is not an integer. The server refuses the command.
-    seconds: Optional[float]
-    # False when a key that exists with no TTL still has none after the command:
-    # a condition is not met, or the server refuses the command.
-    covers_earlier_write: bool
-
-
 def check_unit(commands: Sequence[tuple[CommandInfo, Sequence[object]]]) -> UnitCheck:
     check = UnitCheck([], [], [], [])
     # Keys that a later command gives a TTL, so go from the last command back.
@@ -96,9 +88,11 @@ def check_unit(commands: Sequence[tuple[CommandInfo, Sequence[object]]]) -> Unit
             continue
         expiry = _expiry(entry, words, options) if entry.sets_ttl else None
         if expiry is not None:
-            if expiry.seconds is not None and expiry.seconds > 0:
-                check.ttls.append(expiry.seconds)
-            if expiry.covers_earlier_write:
+            seconds = _seconds(*expiry)
+            # A value that is not an integer: the server refuses the command.
+            if seconds is not None:
+                if seconds > 0:
+                    check.ttls.append(seconds)
                 expired_later.add(_key(words[1]))
             continue
         created = {_key(words[i]) for i in created_key_positions(entry, args)}
@@ -126,12 +120,11 @@ def _options(entry: CommandInfo, words: Sequence[object]) -> dict[str, object]:
 
 def _expiry(
     entry: CommandInfo, words: Sequence[object], options: Mapping[str, object]
-) -> Optional[_Expiry]:
+) -> Optional[tuple[str, object]]:
     """
-    The expiry that a command sets on its key, None if it sets none
+    The expiry option and value that a command gives its key
     """
     name = entry.name
-    covers_earlier_write = True
     if name in _EXPIRY_ARGUMENT:
         if len(words) < 3:
             return None
@@ -141,29 +134,28 @@ def _expiry(
         if not given:
             return None
         option, value = given[0], options[given[0]]
-
-    amount = _int(value)
     if name == "RESTORE":
+        amount = _int(value)
         if amount is not None and amount <= 0:
+            # A `RESTORE` with a TTL of 0 sets no TTL.
             return None
         if "ABSTTL" in options:
             option = "PXAT"
-        covers_earlier_write = "REPLACE" in options
-    elif name == "SET":
-        covers_earlier_write = "NX" not in options
-    elif "XX" in options or "GT" in options:
-        covers_earlier_write = False
+    return option, value
 
+
+def _seconds(option: str, value: object) -> Optional[float]:
+    """
+    The TTL in seconds from now
+    """
+    amount = _int(value)
     if amount is None:
-        return _Expiry(None, False)
-    if amount <= 0 and name in ("GETEX", "PSETEX", "SET", "SETEX"):
-        # The server refuses these. The `EXPIRE` family deletes the key.
-        covers_earlier_write = False
+        return None
     per_second, absolute = _EXPIRY_OPTIONS[option]
     seconds = amount / per_second
     if absolute:
         seconds -= time.time()
-    return _Expiry(seconds, covers_earlier_write)
+    return seconds
 
 
 def _key(key: object) -> str:
