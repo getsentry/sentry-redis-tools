@@ -11,12 +11,20 @@ Each command through this client basically does the same thing:
 2. Send the command to the backing client
 
 For pipelines, queued commands go through the same checks as single commands.
+
+A write that can leave a key with no TTL breaks the TTL rule. Each use case is designated
+a level of TTL enforcement:
+- `enforce`: raise `MissingTTLError` before anything is sent
+- `report`: send it and log once per use case and command in each process
+
+Commands that remove a TTL raise under both policies. Scripts are not checked.
 """
 
 from __future__ import annotations
 
 import functools
 import hashlib
+import logging
 import threading
 import time
 from collections import Counter
@@ -49,9 +57,11 @@ from sentry_redis_tools.config import (
     ClusterConfig,
     RedisClusterConfig,
     SingleClusterConfig,
+    TtlPolicy,
 )
 from sentry_redis_tools.errors import (
     ConfigNotSetError,
+    MissingTTLError,
     NoDefaultClusterError,
     UnknownUseCaseError,
     UnsupportedCommandError,
@@ -59,6 +69,7 @@ from sentry_redis_tools.errors import (
 from sentry_redis_tools.failover_redis import FailoverRedis
 from sentry_redis_tools.metrics import Metrics
 from sentry_redis_tools.retrying_cluster import RetryingRedisCluster
+from sentry_redis_tools.ttl import Violation, check_unit
 
 try:
     from redis.exceptions import RedisClusterException
@@ -76,6 +87,8 @@ __all__ = [
     "StrictRedisClientPipeline",
     "get_client",
 ]
+
+logger = logging.getLogger(__name__)
 
 _DEFAULT_CLUSTER = "default"
 
@@ -122,11 +135,34 @@ class _Backing:
 # Attributes that `RedisClient.__init__` sets. `__getattr__` never forwards
 # them, so a client that was not initialized does not build a backing client.
 _OWN_ATTRIBUTES: frozenset[str] = frozenset(
-    ["use_case", "cluster_name", "_backing", "_metrics"]
+    ["use_case", "cluster_name", "_backing", "_metrics", "_ttl_policy"]
 )
 
 # Tag for metrics associated with a pipeline
 _PIPELINE_COMMAND = "PIPELINE"
+
+
+# (use case, command) pairs already logged
+_logged_ttl_violations: set[tuple[str, str]] = set()
+_logged_ttl_violations_lock = threading.Lock()
+
+
+def _log_ttl_violation_once(use_case: str, violation: Violation) -> None:
+    """
+    Log a TTL violation once per use case and command in each process, with the
+    first key seen
+    """
+    with _logged_ttl_violations_lock:
+        seen = (use_case, violation.command)
+        if seen in _logged_ttl_violations:
+            return
+        _logged_ttl_violations.add(seen)
+    logger.warning(
+        "redis use case %r: %s can leave a key with no TTL (key %r)",
+        use_case,
+        violation.command,
+        violation.key,
+    )
 
 
 class RedisClient:
@@ -149,6 +185,7 @@ class RedisClient:
         backing: _Backing,
         *,
         metrics: Optional[Metrics] = None,
+        ttl_policy: TtlPolicy = TtlPolicy.ENFORCE,
     ) -> None:
         # redis-py `__init__` not called on purpose: it makes a connection
         # pool, and the 4.x `RedisCluster` connects
@@ -156,6 +193,7 @@ class RedisClient:
         self.cluster_name = cluster_name
         self._backing = backing
         self._metrics = metrics  # None means nothing gets recorded
+        self._ttl_policy = TtlPolicy(ttl_policy)
 
     def __getattr__(self, name: str) -> Any:
         # Disable attribute forwarding so we don't end up doing stuff like copying
@@ -189,8 +227,40 @@ class RedisClient:
         Check the command and send it to the backing client.
         """
         entry, args = self._prepare(args)
+        self._check_ttl([(entry, args)])
         reply = self._send(entry, args, kwargs)
         return self._strip_reply(entry, reply)
+
+    def _check_ttl(self, commands: Sequence[tuple[CommandInfo, Sequence[Any]]]) -> None:
+        """
+        Apply the TTL policy to one unit (either a single command, or whole pipeline)
+        """
+        check = check_unit(commands)
+        violations = check.removed + check.missing
+        metrics = self._metrics
+        if metrics is not None:
+            for violation in violations:
+                metrics.increment(
+                    "redis.client.ttl.violation",
+                    tags={
+                        "use_case": self.use_case,
+                        "command": violation.command,
+                        "policy": self._ttl_policy.value,
+                    },
+                )
+        rejected = (
+            violations if self._ttl_policy is TtlPolicy.ENFORCE else check.removed
+        )
+        if rejected:
+            found = ", ".join(
+                f"{violation.command} (key {violation.key!r})"
+                for violation in dict.fromkeys(rejected)
+            )
+            raise MissingTTLError(
+                f"use case {self.use_case!r}: {found} would leave a key with no TTL"
+            )
+        for violation in check.missing:
+            _log_ttl_violation_once(self.use_case, violation)
 
     def _send(
         self, entry: CommandInfo, args: tuple[Any, ...], kwargs: Mapping[str, Any]
@@ -419,6 +489,11 @@ class RedisClientPipeline:
         """
         client = self._use_case_client
         entry, sent_args = client._prepare(args)
+
+        if getattr(self, "watching", False) and not getattr(
+            self, "explicit_transaction", False
+        ):
+            client._check_ttl([(entry, sent_args)])
         metrics = client._metrics
         start = time.monotonic()
         try:
@@ -452,6 +527,7 @@ class RedisClientPipeline:
         )
 
         client = self._use_case_client
+        client._check_ttl([(command.entry, command.args) for command in queue])
         replies = client._send_pipeline(
             tuple(queue), transaction, lambda: self._send_queue(raise_on_error)
         )
@@ -804,11 +880,14 @@ def get_client(use_case: str, *, decode_responses: bool = True) -> RedisClient:
             return client
 
         backing = _get_backing(cluster_name, cluster, decode_responses)
+        args = (name, cluster_name, backing)
+        options: dict[str, Any] = {
+            "metrics": state.metrics,
+            "ttl_policy": state.ttl_policy_overrides.get(name, state.ttl_policy),
+        }
         if isinstance(cluster, RedisClusterConfig):
             if cluster.key_prefix is None:
-                client = RedisClusterClient(
-                    name, cluster_name, backing, metrics=state.metrics
-                )
+                client = RedisClusterClient(*args, **options)
             else:
                 # only tests set a key_prefix
                 from sentry_redis_tools.prefixed_client import (
@@ -816,15 +895,9 @@ def get_client(use_case: str, *, decode_responses: bool = True) -> RedisClient:
                 )
 
                 client = PrefixedRedisClusterClient(
-                    name,
-                    cluster_name,
-                    backing,
-                    key_prefix=cluster.key_prefix,
-                    metrics=state.metrics,
+                    *args, key_prefix=cluster.key_prefix, **options
                 )
         else:
-            client = StrictRedisClient(
-                name, cluster_name, backing, metrics=state.metrics
-            )
+            client = StrictRedisClient(*args, **options)
         _clients[key] = client
         return client
