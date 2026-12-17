@@ -18,13 +18,13 @@ from sentry_redis_tools import (
     override_config,
     set_config,
 )
+from sentry_redis_tools import config as config_module
 from sentry_redis_tools.config import (
     HostConfig,
     RedisClusterConfig,
     SingleClusterConfig,
     TtlPolicy,
 )
-from sentry_redis_tools import config as config_module
 from sentry_redis_tools.metrics import DummyMetricsBackend
 
 

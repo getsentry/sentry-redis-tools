@@ -1,13 +1,12 @@
-import pytest
-
 from typing import Callable, Iterator, Type
 from unittest import mock
 
+import pytest
 from redis.exceptions import BusyLoadingError, ConnectionError
+
 from sentry_redis_tools import RedisClient, get_client, override_config
 from sentry_redis_tools.clients import RedisCluster
 from sentry_redis_tools.retrying_cluster import ClusterError, RetryingRedisCluster
-
 from tests.conftest import initialize_redis_cluster
 
 

@@ -10,8 +10,6 @@ from __future__ import annotations
 
 from typing import Any, Iterable, Iterator, Optional, Sequence, override
 
-from sentry_redis_tools.metrics import Metrics
-
 from sentry_redis_tools import redis_client as _redis_client
 from sentry_redis_tools.commands import (
     CommandInfo,
@@ -21,6 +19,7 @@ from sentry_redis_tools.commands import (
 )
 from sentry_redis_tools.config import TtlPolicy
 from sentry_redis_tools.errors import UnsupportedCommandError
+from sentry_redis_tools.metrics import Metrics
 
 __all__ = ["PrefixedRedisClusterClient"]
 

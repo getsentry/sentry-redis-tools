@@ -37,10 +37,10 @@ from sentry_redis_tools import (
 )
 from sentry_redis_tools import config as config_module
 from sentry_redis_tools import redis_client as redis_client_module
-from sentry_redis_tools.config import TtlPolicy
-from sentry_redis_tools.prefixed_client import PrefixedRedisClusterClient
 from sentry_redis_tools.clients import RedisCluster, StrictRedis
+from sentry_redis_tools.config import TtlPolicy
 from sentry_redis_tools.metrics import Metrics
+from sentry_redis_tools.prefixed_client import PrefixedRedisClusterClient
 from sentry_redis_tools.redis_client import QueuedCommand
 from tests.conftest import initialize_redis_cluster
 from tests.recording_metrics import MetricCall, RecordingMetrics

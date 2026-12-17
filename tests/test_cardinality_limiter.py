@@ -5,7 +5,6 @@ from typing import Collection, Optional, Sequence, Union
 import pytest
 
 from sentry_redis_tools import cardinality_limiter, clients
-from sentry_redis_tools.clients import StrictRedis, BlasterClient, RedisCluster
 from sentry_redis_tools.cardinality_limiter import (
     CardinalityLimiter,
     GrantedQuota,
@@ -13,6 +12,7 @@ from sentry_redis_tools.cardinality_limiter import (
     RedisCardinalityLimiter,
     RequestedQuota,
 )
+from sentry_redis_tools.clients import BlasterClient, RedisCluster, StrictRedis
 
 
 @pytest.fixture

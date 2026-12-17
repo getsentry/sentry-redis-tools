@@ -14,8 +14,8 @@ from typing import (
     override,
 )
 
-from sentry_redis_tools.metrics import Metrics
 from sentry_redis_tools.clients import BlasterClient, RedisCluster, StrictRedis
+from sentry_redis_tools.metrics import Metrics
 
 Hash = int
 Timestamp = int
@@ -485,7 +485,6 @@ class RedisBlasterBackend(RedisBackend):
         self, unit_keys_to_get: Sequence[str], set_keys_to_count: Sequence[str]
     ) -> Tuple[Mapping[str, int], Mapping[str, int]]:
         with self.client.map() as client:
-
             mget_result = client.mget(unit_keys_to_get)
 
             scard_results = [client.scard(key) for key in set_keys_to_count]

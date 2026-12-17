@@ -1,12 +1,12 @@
 from typing import Any, override
 
-from sentry_redis_tools.clients import RedisCluster
-
 from redis.exceptions import (
     BusyLoadingError,
     ConnectionError,
     TimeoutError,
 )
+
+from sentry_redis_tools.clients import RedisCluster
 
 try:
     # redis-py 4.x only; the type check runs on redis-py 3.x

@@ -13,7 +13,6 @@ from sentry_redis_tools.errors import (
     UnknownUseCaseError,
     UnsupportedCommandError,
 )
-
 from sentry_redis_tools.redis_client import (
     RedisClient,
     RedisClientPipeline,

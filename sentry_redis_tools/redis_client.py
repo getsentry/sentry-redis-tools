@@ -702,9 +702,7 @@ def _client_lock_class(lock_class: type[Lock]) -> type[Lock]:
 
 # `lock` takes its redis-py options as keywords: redis-py 3.x and 4.x order them
 # differently.
-class StrictRedisClient(
-    RedisClient, StrictRedis
-):  # ty: ignore[incompatible-method-override]
+class StrictRedisClient(RedisClient, StrictRedis):  # ty: ignore[incompatible-method-override]
     """
     The use case client for a `single` cluster.
     """

@@ -5,13 +5,13 @@ import time
 from typing import Any, Callable, override
 
 from redis.client import Pipeline
-
-from sentry_redis_tools.clients import StrictRedis
 from redis.exceptions import (
     ConnectionError,
     ReadOnlyError,
     TimeoutError,
 )
+
+from sentry_redis_tools.clients import StrictRedis
 
 
 def _sentry_wrap_with_retry(
