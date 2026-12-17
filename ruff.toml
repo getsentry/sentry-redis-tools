@@ -6,7 +6,7 @@ unsafe-fixes = false
 [lint]
 preview = true
 select = [
-    "F", "B", "BLE001", "PLE", "YTT",
+    "F", "B", "BLE001", "PLE", "YTT", "I001",
     "E711", "E713", "E714", "E721", "E722", "E902", "W605",
     "ANN001", "ANN002", "ANN003", "ANN201",
     "ASYNC100", "ASYNC105", "ASYNC2",

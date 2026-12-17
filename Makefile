@@ -11,12 +11,14 @@ redis-cluster:
 .PHONY: redis-cluster
 
 format:
-	black sentry_redis_tools/ tests/
+	ruff check --select I001 --fix
+	ruff format
 .PHONY: format
 
 lint:
 	ty check
 	ruff check
+	ruff format --check
 .PHONY: lint
 
 docs:
