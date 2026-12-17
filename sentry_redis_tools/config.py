@@ -87,7 +87,7 @@ class DelegatorMember:
 @dataclass(frozen=True)
 class DelegatorConfig:
     """
-    A cluster of kind `delegator`: commands go to the primary, writes are mirrored to secondary
+    A cluster of kind `delegator`: commands go to the primary, writes are mirrored to the secondaries.
     """
 
     clusters: tuple[DelegatorMember, ...]
