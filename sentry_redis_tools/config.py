@@ -87,8 +87,7 @@ class DelegatorMember:
 @dataclass(frozen=True)
 class DelegatorConfig:
     """
-    A cluster of kind `delegator`, which moves a use case between clusters:
-    commands go to the primary member, and writes are mirrored to the secondaries.
+    A cluster of kind `delegator`: commands go to the primary, writes are mirrored to secondary
     """
 
     clusters: tuple[DelegatorMember, ...]
