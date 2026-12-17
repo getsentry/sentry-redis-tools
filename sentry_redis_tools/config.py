@@ -76,8 +76,7 @@ ClusterConfig = Union[SingleClusterConfig, RedisClusterConfig]
 @dataclass(frozen=True)
 class DelegatorMember:
     """
-    One cluster of a `delegator`: the `name` of a `single` or `cluster` entry.
-    Only secondaries have an `exposure`.
+    One of the clusters of a `delegator`.
     """
 
     name: str
