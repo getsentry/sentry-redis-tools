@@ -6,20 +6,28 @@ import json
 from collections.abc import Generator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
+from enum import StrEnum
 from typing import (
     Any,
     Iterable,
-    Literal,
     Mapping,
     Optional,
     Union,
-    get_args,
 )
 
 from sentry_redis_tools.errors import InvalidConfigError
 from sentry_redis_tools.metrics import Metrics
 
-TtlPolicy = Literal["enforce", "report"]
+
+class TtlPolicy(StrEnum):
+    """
+    What the client does with a write that can leave a key with no TTL
+    """
+
+    # raise `MissingTTLError` before anything is sent
+    ENFORCE = "enforce"
+    # send it, count it, and log once per use case and command
+    REPORT = "report"
 
 
 @dataclass(frozen=True)
@@ -76,7 +84,7 @@ class _State:
     config: UseCaseConfig
     use_cases: Optional[frozenset[str]] = None
     metrics: Optional[Metrics] = None
-    ttl_policy: TtlPolicy = "enforce"
+    ttl_policy: TtlPolicy = TtlPolicy.ENFORCE
     ttl_policy_overrides: Mapping[str, TtlPolicy] = field(default_factory=dict)
 
 
@@ -100,7 +108,7 @@ def set_config(
     *,
     metrics: Optional[Metrics] = None,
     use_cases: Optional[Iterable[str]] = None,
-    ttl_policy: TtlPolicy = "enforce",
+    ttl_policy: TtlPolicy = TtlPolicy.ENFORCE,
     ttl_policy_overrides: Optional[Mapping[str, TtlPolicy]] = None,
 ) -> None:
     """
@@ -189,7 +197,7 @@ def _check_type(path: str, value: object, kind: type, problems: list[str]) -> bo
 
 
 def _check_ttl_policy(path: str, value: object, problems: list[str]) -> None:
-    if value not in get_args(TtlPolicy):
+    if value not in TtlPolicy:
         problems.append(f"{path}: expected 'enforce' or 'report', got {value!r}")
 
 

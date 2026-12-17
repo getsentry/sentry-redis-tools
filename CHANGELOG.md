@@ -1,5 +1,32 @@
 # Changelog and versioning
 
+## 0.6.0
+
+### Breaking Changes 🛠
+
+- Require python 3.13 by @joshuarli with @sentry-junior in [#45](https://github.com/getsentry/sentry-redis-tools/pull/45)
+
+### New Features ✨
+
+#### Client
+
+- Enforce a TTL on every key written by @strongs with @claude in [#43](https://github.com/getsentry/sentry-redis-tools/pull/43)
+- Record redis command metrics per use case by @strongs with @claude in [#42](https://github.com/getsentry/sentry-redis-tools/pull/42)
+- Add scripts and locks to RedisClient by @strongs with @claude in [#40](https://github.com/getsentry/sentry-redis-tools/pull/40)
+- Add pipelines to RedisClient by @strongs with @claude in [#36](https://github.com/getsentry/sentry-redis-tools/pull/36)
+- Add key_prefix to RedisClient by @strongs with @claude in [#35](https://github.com/getsentry/sentry-redis-tools/pull/35)
+- Add the cluster RedisClusterClient by @strongs with @claude in [#41](https://github.com/getsentry/sentry-redis-tools/pull/41)
+- Add get_client and the single-node RedisClient by @strongs with @claude in [#38](https://github.com/getsentry/sentry-redis-tools/pull/38)
+
+#### Config
+
+- Validate and store the use case config by @strongs with @claude in [#33](https://github.com/getsentry/sentry-redis-tools/pull/33)
+- Add the use case config model by @strongs with @claude in [#37](https://github.com/getsentry/sentry-redis-tools/pull/37)
+
+#### Other
+
+- (commands) Add the Redis command table by @strongs with @claude in [#34](https://github.com/getsentry/sentry-redis-tools/pull/34)
+
 ## 0.5.3
 
 ### Bug Fixes 🐛

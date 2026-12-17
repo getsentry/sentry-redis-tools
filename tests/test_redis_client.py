@@ -37,6 +37,7 @@ from sentry_redis_tools import (
 )
 from sentry_redis_tools import config as config_module
 from sentry_redis_tools import redis_client as redis_client_module
+from sentry_redis_tools.config import TtlPolicy
 from sentry_redis_tools.prefixed_client import PrefixedRedisClusterClient
 from sentry_redis_tools.clients import RedisCluster, StrictRedis
 from sentry_redis_tools.metrics import Metrics
@@ -77,8 +78,12 @@ CROSS_SLOT_KEYS = ["a", "b", "c"]
 
 @pytest.fixture(autouse=True)
 def restore_config(monkeypatch: pytest.MonkeyPatch) -> None:
-    # Puts the config state back after a test that calls `set_config`.
-    monkeypatch.setattr(config_module, "_state", config_module._get_state())
+    # Puts the config state back after the test. `override_config` takes the TTL
+    # policy from this state, so most tests can write keys with no TTL.
+    state = config_module._State(
+        config_module.UseCaseConfig({}, {}), ttl_policy=TtlPolicy.REPORT
+    )
+    monkeypatch.setattr(config_module, "_state", state)
 
 
 def _closed_port() -> int:
@@ -454,7 +459,7 @@ def test_ttl(data_case: Case) -> None:
     c = case.client
     c.set("t", "v", ex=100)
     assert 0 < c.ttl("t") <= 100
-    assert c.persist("t")
+    c.set("t", "v")
     assert c.ttl("t") == -1
     assert c.expire("t", 50)
     assert 0 < c.pttl("t") <= 50_000
@@ -871,7 +876,9 @@ def test_pipeline_hook_sees_the_queue() -> None:
     _flush("cluster")
     with override_config({"clusters": {"default": CLUSTER}}):
         backing = get_client("test")._backing
-    client = Recording("test", "default", backing, key_prefix=PREFIX)
+    client = Recording(
+        "test", "default", backing, key_prefix=PREFIX, ttl_policy=TtlPolicy.REPORT
+    )
     pipe = client.pipeline()
     pipe.execute_command("SET", "a", "v")
     pipe.rpush("{q}1", "x").blpop(["{q}1"], timeout=1)
@@ -1176,12 +1183,15 @@ def test_key_prefix_on_the_lock_key(prefixed: Case) -> None:
 METRICS_CLUSTER = "main"
 
 
-def _recorded(kind: str, metrics: Metrics) -> RedisClient:
+def _recorded(
+    kind: str, metrics: Metrics, ttl_policy: TtlPolicy = TtlPolicy.REPORT
+) -> RedisClient:
     _flush(kind)
     cluster = SINGLE if kind == "single" else CLUSTER
     set_config(
         {"routes": {"uc": METRICS_CLUSTER}, "clusters": {METRICS_CLUSTER: cluster}},
         metrics=metrics,
+        ttl_policy=ttl_policy,
     )
     return get_client("uc")
 
@@ -1208,15 +1218,16 @@ def recorded_single(metrics: RecordingMetrics) -> RedisClient:
 def _calls(metrics: RecordingMetrics) -> list[tuple[str, str, dict[str, str]]]:
     """
     The calls without their values. Counters count 1, and timings are
-    seconds.
+    seconds. The TTL metrics have their own tests.
     """
-    for call in metrics.calls:
+    calls = [c for c in metrics.calls if not c.name.startswith("redis.client.ttl.")]
+    for call in calls:
         if call.type == "timing":
             assert isinstance(call.value, float)
             assert call.value >= 0
         else:
             assert call.value == 1
-    return [(call.type, call.name, call.tags) for call in metrics.calls]
+    return [(call.type, call.name, call.tags) for call in calls]
 
 
 def _command(
@@ -1291,7 +1302,7 @@ def test_pipeline_counts_each_command_name_once(
     pipe = c.pipeline(transaction=False)
     pipe.set("a", "1").get("a").set("b", "2").set("c", "3")
     assert pipe.execute() == [True, "1", True, True]
-    counts = [call for call in metrics.calls if call.type == "increment"]
+    counts = [call for call in metrics.calls if call.name == "redis.client.command"]
     assert [(call.name, call.value, call.tags) for call in counts] == [
         ("redis.client.command", 3, _command(kind, "SET", pipeline=True)[2]),
         ("redis.client.command", 1, _command(kind, "GET", pipeline=True)[2]),
@@ -1503,6 +1514,7 @@ def test_metrics_of_a_key_prefix_client(metrics: RecordingMetrics) -> None:
     set_config(
         {"clusters": {METRICS_CLUSTER: cluster}, "routes": {"uc": METRICS_CLUSTER}},
         metrics=metrics,
+        ttl_policy=TtlPolicy.REPORT,
     )
     c = get_client("uc")
     assert type(c) is PrefixedRedisClusterClient
@@ -1514,7 +1526,7 @@ def test_no_metrics_backend(metrics: RecordingMetrics) -> None:
     _recorded("single", metrics).get("k")
     before = list(metrics.calls)
     _flush("single")
-    set_config({"clusters": {"default": SINGLE}})
+    set_config({"clusters": {"default": SINGLE}}, ttl_policy=TtlPolicy.REPORT)
     c = get_client("uc")
     assert c.set("k", "v")
     pipe = c.pipeline()

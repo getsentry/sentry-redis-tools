@@ -41,7 +41,7 @@ class NoDefaultClusterError(SentryRedisToolsError):
 
 class MissingTTLError(SentryRedisToolsError):
     """
-    A write command did not set a TTL on its key.
+    A write can leave a key with no TTL, or a command removes a TTL.
     """
 
 

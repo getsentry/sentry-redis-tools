@@ -19,6 +19,7 @@ from sentry_redis_tools.commands import (
     lookup_command,
     normalize_args,
 )
+from sentry_redis_tools.config import TtlPolicy
 from sentry_redis_tools.errors import UnsupportedCommandError
 
 __all__ = ["PrefixedRedisClusterClient"]
@@ -66,8 +67,11 @@ class PrefixedRedisClusterClient(_redis_client.RedisClusterClient):
         *,
         key_prefix: str,
         metrics: Optional[Metrics] = None,
+        ttl_policy: TtlPolicy = TtlPolicy.ENFORCE,
     ) -> None:
-        super().__init__(use_case, cluster_name, backing, metrics=metrics)
+        super().__init__(
+            use_case, cluster_name, backing, metrics=metrics, ttl_policy=ttl_policy
+        )
         self.key_prefix = key_prefix
 
     @override
