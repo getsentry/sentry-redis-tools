@@ -2,6 +2,7 @@ import enum
 import gc
 import os
 import socket
+import threading
 from dataclasses import dataclass
 from typing import Any, Callable, Iterator, Optional, Sequence, Union
 from unittest import mock
@@ -19,7 +20,6 @@ from sentry_redis_tools import (
     RedisClientPipeline,
     RedisClientScript,
     RedisClusterClient,
-    SentryRedisToolsError,
     StrictRedisClient,
     UnknownUseCaseError,
     UnsupportedCommandError,
@@ -32,7 +32,11 @@ from sentry_redis_tools import redis_client as redis_client_module
 from sentry_redis_tools.config import TtlPolicy
 from sentry_redis_tools.prefixed_client import PrefixedRedisClusterClient
 from sentry_redis_tools.metrics import Metrics
-from sentry_redis_tools.redis_client import QueuedCommand
+from sentry_redis_tools.redis_client import (
+    ClusterDelegatorClient,
+    QueuedCommand,
+    StrictDelegatorClient,
+)
 from tests.conftest import initialize_redis_cluster
 from tests.recording_metrics import MetricCall, RecordingMetrics
 
@@ -62,15 +66,60 @@ CLUSTER_PORTS = [16379, 16380, 16381]
 # Keys in three different slots of the test cluster.
 CROSS_SLOT_KEYS = ["a", "b", "c"]
 
+# The secondary of most delegator tests: db 1 of the single Redis, so it can be
+# told apart from a primary on db 0.
+SINGLE_DB1: dict[str, Any] = {**SINGLE, "db": 1}
+
 
 @pytest.fixture(autouse=True)
-def restore_config(monkeypatch: pytest.MonkeyPatch) -> None:
+def restore_config(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     # Puts the config state back after the test. `override_config` takes the TTL
     # policy from this state, so most tests can write keys with no TTL.
     state = config_module._State(
         config_module.UseCaseConfig({}, {}), ttl_policy=TtlPolicy.REPORT
     )
     monkeypatch.setattr(config_module, "_state", state)
+    yield
+    # Mirrored writes must not land in the next test.
+    _drain()
+
+
+def _drain() -> None:
+    for worker in list(redis_client_module._workers.values()):
+        worker.queue.join()
+
+
+def _delegator(
+    primary: dict[str, Any], secondary: dict[str, Any], exposure: float = 1.0
+) -> dict[str, Any]:
+    """
+    A config whose `default` is a delegator from `primary` to `secondary`
+    """
+    return {
+        "clusters": {
+            "default": {
+                "kind": "delegator",
+                "clusters": [
+                    {"name": "primary", "primary": True},
+                    {"name": "secondary", "primary": False, "exposure": exposure},
+                ],
+            },
+            "primary": primary,
+            "secondary": secondary,
+        }
+    }
+
+
+def _config(kind: str, delegated: bool) -> dict[str, Any]:
+    """
+    A config whose `default` is a cluster of `kind`, or a delegator from it to
+    db 1 of the single Redis
+    """
+    cluster = SINGLE if kind == "single" else CLUSTER
+    if not delegated:
+        return {"clusters": {"default": cluster}}
+    redis.StrictRedis(port=SINGLE_PORT, db=1).flushdb()
+    return _delegator(cluster, SINGLE_DB1)
 
 
 def _closed_port() -> int:
@@ -161,23 +210,6 @@ def test_kind_of_client() -> None:
     assert isinstance(single, RedisClient)
     assert isinstance(cluster, RedisClient)
     assert isinstance(single, redis.StrictRedis)
-
-
-def test_delegator_has_no_client_yet(builds: _BuildCounter) -> None:
-    config = {
-        "routes": {"moving": "d"},
-        "clusters": {
-            "default": SINGLE,
-            "d": {
-                "kind": "delegator",
-                "clusters": [{"name": "default", "primary": True}],
-            },
-        },
-    }
-    with override_config(config):
-        with pytest.raises(SentryRedisToolsError, match="delegator 'd'"):
-            get_client("moving")
-    assert builds.calls == 0
 
 
 def test_str_enum_use_case_shares_the_client() -> None:
@@ -363,18 +395,18 @@ class Case:
 
 @pytest.fixture(
     params=[
-        ("single", True),
-        ("single", False),
-        ("cluster", True),
-        ("cluster", False),
+        (kind, decode, delegated)
+        for delegated in (False, True)
+        for kind in ("single", "cluster")
+        for decode in (True, False)
     ],
-    ids=["single-decode", "single-bytes", "cluster-decode", "cluster-bytes"],
+    ids=lambda p: f"{p[0]}-{'decode' if p[1] else 'bytes'}"
+    + ("-delegator" if p[2] else ""),
 )
 def case(request: pytest.FixtureRequest) -> Iterator[Case]:
-    kind, decode = request.param
+    kind, decode, delegated = request.param
     _flush(kind)
-    cluster = SINGLE if kind == "single" else CLUSTER
-    with override_config({"clusters": {"default": cluster}}):
+    with override_config(_config(kind, delegated)):
         yield Case(get_client("test", decode_responses=decode), decode, kind)
 
 
@@ -417,20 +449,25 @@ _DATA_CASES = [
 ]
 
 
-def _data_case_id(param: tuple[str, bool, Optional[dict[str, Any]]]) -> str:
-    kind, decode, options = param
+# Each case also runs on a delegator from that kind.
+_DATA_PARAMS = [(*p, delegated) for delegated in (False, True) for p in _DATA_CASES]
+
+
+def _data_case_id(
+    param: tuple[str, bool, Optional[dict[str, Any]], bool],
+) -> str:
+    kind, decode, options, delegated = param
     name = f"{kind}-{'decode' if decode else 'bytes'}"
-    if options is None:
-        return name
-    return f"{name}-pipeline-{options.get('transaction', 'default')}"
+    if options is not None:
+        name = f"{name}-pipeline-{options.get('transaction', 'default')}"
+    return f"{name}-delegator" if delegated else name
 
 
-@pytest.fixture(params=_DATA_CASES, ids=[_data_case_id(p) for p in _DATA_CASES])
+@pytest.fixture(params=_DATA_PARAMS, ids=[_data_case_id(p) for p in _DATA_PARAMS])
 def data_case(request: pytest.FixtureRequest) -> Iterator[Case]:
-    kind, decode, options = request.param
+    kind, decode, options, delegated = request.param
     _flush(kind)
-    cluster = SINGLE if kind == "single" else CLUSTER
-    with override_config({"clusters": {"default": cluster}}):
+    with override_config(_config(kind, delegated)):
         client = get_client("test", decode_responses=decode)
         if options is None:
             yield Case(client, decode, kind)
@@ -632,12 +669,14 @@ def _plain(kind: str) -> Any:
     return _plain_cluster()
 
 
-@pytest.fixture(params=["single", "cluster"])
+@pytest.fixture(
+    params=[("single", False), ("cluster", False), ("single", True), ("cluster", True)],
+    ids=["single", "cluster", "single-delegator", "cluster-delegator"],
+)
 def kind_case(request: pytest.FixtureRequest) -> Iterator[tuple[str, RedisClient]]:
-    kind = request.param
+    kind, delegated = request.param
     _flush(kind)
-    cluster = SINGLE if kind == "single" else CLUSTER
-    with override_config({"clusters": {"default": cluster}}):
+    with override_config(_config(kind, delegated)):
         yield kind, get_client("test")
 
 
@@ -929,6 +968,9 @@ def test_registered_script_runs_after_script_flush(
     kind, c = kind_case
     script = c.register_script(COUNTER_SCRIPT)
     assert script(keys=["k"], args=[1]) == 1
+    # A delegator's secondary shares the server's script cache: its mirrored
+    # `EVAL` must not arrive after the flush.
+    _drain()
     _flush_scripts(kind)
     assert not _script_exists(kind, "k", script.sha)
     # `EVALSHA` fails with `NOSCRIPT`, and `EVAL` runs and caches it.
@@ -1549,3 +1591,437 @@ def test_recording_metrics() -> None:
         MetricCall("gauge", "b", 2.5, {"t": "x"}),
         MetricCall("timing", "c", 3, {}),
     ]
+
+
+# Delegator.
+
+
+def _plain_db1() -> redis.StrictRedis:
+    return redis.StrictRedis(port=SINGLE_PORT, db=1)
+
+
+def _plain_of(cluster: dict[str, Any]) -> Any:
+    if cluster is CLUSTER:
+        return _plain_cluster()
+    return redis.StrictRedis(port=SINGLE_PORT, db=cluster.get("db", 0))
+
+
+def _delegator_metrics(
+    metrics: Metrics,
+    primary: dict[str, Any] = SINGLE,
+    secondary: dict[str, Any] = SINGLE_DB1,
+    exposure: float = 1.0,
+) -> RedisClient:
+    _flush("single")
+    _plain_db1().flushdb()
+    if CLUSTER in (primary, secondary):
+        _flush("cluster")
+    set_config(
+        {**_delegator(primary, secondary, exposure), "routes": {"uc": "default"}},
+        metrics=metrics,
+        ttl_policy=TtlPolicy.REPORT,
+    )
+    return get_client("uc")
+
+
+def _delegator_calls(
+    metrics: RecordingMetrics, name: str
+) -> list[tuple[Union[int, float], dict[str, str]]]:
+    return [
+        (call.value, call.tags)
+        for call in metrics.calls
+        if call.name == f"redis.delegator.secondary.{name}"
+    ]
+
+
+@pytest.fixture
+def held_workers(monkeypatch: pytest.MonkeyPatch) -> Iterator[threading.Event]:
+    """
+    Workers wait for the event before they take anything from their queue
+    """
+    release = threading.Event()
+    run = redis_client_module._Worker._run
+
+    def held(self: Any) -> None:
+        release.wait()
+        run(self)
+
+    monkeypatch.setattr(redis_client_module._Worker, "_run", held)
+    yield release
+    release.set()
+
+
+@pytest.mark.parametrize(
+    "primary,client_class",
+    [(SINGLE, StrictDelegatorClient), (CLUSTER, ClusterDelegatorClient)],
+    ids=["single", "cluster"],
+)
+def test_delegator_client_class(
+    primary: dict[str, Any], client_class: type[RedisClient]
+) -> None:
+    config = {**_delegator(primary, SINGLE_DB1), "routes": {"direct": "primary"}}
+    with override_config(config):
+        client = get_client("test")
+        direct = get_client("direct")
+    assert type(client) is client_class
+    assert isinstance(client, RedisClient)
+    # One backing client for the primary, whichever way it is reached.
+    assert client._backing is direct._backing
+
+
+# Keys of the mixed workload, with hash tags so that a cluster takes each command.
+_WORKLOAD_KEYS = [
+    "{a}s",
+    "{a}n",
+    "{a}l",
+    "{b}h",
+    "{b}gone",
+    "{b}z",
+    "{b}set",
+    "{b}m",
+    "{c}u",
+    "{c}old",
+    "{c}new",
+    "{c}e",
+]
+
+
+def _workload(client: RedisClient, transactions: bool) -> None:
+    client.set("{a}s", "1", ex=100)
+    client.incr("{a}n")
+    client.expire("{a}n", 100)
+    client.hset("{b}h", "f", "v")
+    client.set("{b}gone", "x")
+    client.delete("{b}gone")
+    client.set("{c}u", "x")
+    client.unlink("{c}u")
+    client.set("{c}old", "x", ex=100)
+    client.rename("{c}old", "{c}new")
+    pipe = client.pipeline(transaction=False)
+    pipe.rpush("{a}l", "x", "y").expire("{a}l", 100).zadd("{b}z", {"m": 1})
+    pipe.execute()
+    if transactions:
+        pipe = client.pipeline(transaction=True)
+        pipe.sadd("{b}set", "m").incrby("{b}m", 5)
+        pipe.execute()
+    client.eval("return redis.call('set', KEYS[1], ARGV[1])", 1, "{c}e", "v")
+
+
+def _snapshot(plain: Any) -> dict[str, tuple[Any, bool]]:
+    """
+    Each workload key with its value and whether it has a TTL
+    """
+    reads: dict[bytes, Callable[[str], Any]] = {
+        b"none": lambda k: None,
+        b"string": plain.get,
+        b"hash": plain.hgetall,
+        b"list": lambda k: plain.lrange(k, 0, -1),
+        b"set": plain.smembers,
+        b"zset": lambda k: plain.zrange(k, 0, -1, withscores=True),
+    }
+    snapshot = {}
+    for key in _WORKLOAD_KEYS:
+        kind = plain.type(key)
+        kind = kind if isinstance(kind, bytes) else kind.encode()
+        snapshot[key] = (reads[kind](key), plain.ttl(key) > 0)
+    return snapshot
+
+
+@pytest.mark.parametrize(
+    "primary,secondary",
+    [(SINGLE, SINGLE_DB1), (CLUSTER, SINGLE_DB1), (SINGLE, CLUSTER)],
+    ids=["single-to-single", "cluster-to-single", "single-to-cluster"],
+)
+def test_delegator_mirrors_a_mixed_workload(
+    metrics: RecordingMetrics, primary: dict[str, Any], secondary: dict[str, Any]
+) -> None:
+    client = _delegator_metrics(metrics, primary, secondary)
+    _workload(client, transactions=primary is SINGLE)
+    _drain()
+    expected = _snapshot(_plain_of(primary))
+    assert expected["{c}new"] == (b"x", True)
+    assert expected["{b}gone"] == (None, False)
+    assert _snapshot(_plain_of(secondary)) == expected
+    assert _delegator_calls(metrics, "dropped") == []
+
+
+def test_delegator_moves_hash_tags_together(metrics: RecordingMetrics) -> None:
+    client = _delegator_metrics(metrics, exposure=0.5)
+    tags = [f"t{i}" for i in range(100)]
+    for tag in tags:
+        pipe = client.pipeline(transaction=False)
+        for j in range(3):
+            pipe.set(f"{{{tag}}}:{j}", "v", ex=100)
+        pipe.execute()
+    _drain()
+    secondary = _plain_db1()
+    mirrored = {
+        tag: secondary.exists(*[f"{{{tag}}}:{j}" for j in range(3)]) for tag in tags
+    }
+    assert set(mirrored.values()) == {0, 3}
+    skipped = sum(value for value, _ in _delegator_calls(metrics, "skipped"))
+    assert skipped == 3 * list(mirrored.values()).count(0)
+
+
+def test_delegator_mirrors_nothing_when_the_primary_fails(
+    metrics: RecordingMetrics,
+) -> None:
+    client = _delegator_metrics(metrics)
+    _plain("single").set("s", "v")
+    with pytest.raises(ResponseError):
+        # On the secondary, which has no "s", this would make a list.
+        client.lpush("s", "x")
+    _drain()
+    assert _plain_db1().exists("s") == 0
+    assert _delegator_calls(metrics, "enqueued") == []
+
+
+@pytest.mark.parametrize(
+    "primary,transaction",
+    [(SINGLE, False), (SINGLE, True), (CLUSTER, False)],
+    ids=["single", "single-transaction", "cluster"],
+)
+def test_delegator_pipeline_error_mirrors_the_rest(
+    metrics: RecordingMetrics, primary: dict[str, Any], transaction: bool
+) -> None:
+    client = _delegator_metrics(metrics, primary)
+    _plain_of(primary).set("{a}s", "v")
+    pipe = client.pipeline(transaction=transaction)
+    pipe.set("{a}1", "1").lpush("{a}s", "x").set("{a}2", "2")
+    with pytest.raises(
+        ResponseError, match=r"^Command # 2 \(LPUSH \{a\}s x\) of pipeline caused error"
+    ):
+        pipe.execute()
+    _drain()
+    assert _plain_db1().mget("{a}1", "{a}s", "{a}2") == [b"1", None, b"2"]
+    # A mirrored LPUSH would succeed on the secondary and make "{a}s" a list.
+    assert _plain_db1().exists("{a}s") == 0
+    # Without `raise_on_error` the error stays in place, as on the primary's kind.
+    pipe = client.pipeline(transaction=transaction)
+    replies = pipe.set("{a}3", "3").lpush("{a}s", "x").execute(raise_on_error=False)
+    assert replies[0] is True
+    assert isinstance(replies[1], ResponseError)
+
+
+def test_delegator_drops_a_whole_unit_when_the_queue_is_full(
+    metrics: RecordingMetrics,
+    monkeypatch: pytest.MonkeyPatch,
+    held_workers: threading.Event,
+) -> None:
+    monkeypatch.setattr(redis_client_module, "_QUEUE_SIZE", 2)
+    client = _delegator_metrics(metrics)
+    assert client.set("first", "1", ex=100)
+    # Takes the last place in the queue as one unit, though it has two commands.
+    pipe = client.pipeline(transaction=False)
+    assert pipe.incr("n").expire("n", 100).execute() == [1, True]
+    pipe = client.pipeline(transaction=False)
+    assert pipe.incr("m").expire("m", 100).execute() == [1, True]
+    held_workers.set()
+    _drain()
+    secondary = _plain_db1()
+    assert secondary.get("first") == b"1"
+    assert (secondary.get("n"), secondary.ttl("n") > 0) == (b"1", True)
+    assert secondary.exists("m") == 0
+    assert _delegator_calls(metrics, "dropped") == [
+        (2, {"use_case": "uc", "secondary": "secondary", "reason": "queue_full"})
+    ]
+
+
+def test_delegator_drops_a_batch_when_the_secondary_fails(
+    metrics: RecordingMetrics,
+) -> None:
+    down = {**SINGLE, "port": _closed_port(), "client_args": {"_retries": 0}}
+    client = _delegator_metrics(metrics, secondary=down)
+    assert client.set("k", "v", ex=100)
+    _drain()
+    assert _plain("single").get("k") == b"v"
+    assert _delegator_calls(metrics, "dropped") == [
+        (1, {"use_case": "uc", "secondary": "secondary", "reason": "error"})
+    ]
+    assert _delegator_calls(metrics, "queue_depth") == [(0, {"secondary": "secondary"})]
+    assert _delegator_calls(metrics, "lag") == []
+
+
+def test_delegator_counts_commands_that_fail_on_the_secondary(
+    metrics: RecordingMetrics,
+) -> None:
+    client = _delegator_metrics(metrics)
+    # A string on the secondary only, so the mirrored RPUSH fails there.
+    _plain_db1().set("l", "v")
+    pipe = client.pipeline(transaction=False)
+    assert pipe.rpush("l", "x").set("k", "1").execute() == [1, True]
+    _drain()
+    tags = {"use_case": "uc", "secondary": "secondary"}
+    assert _delegator_calls(metrics, "written") == [(1, tags)]
+    assert _delegator_calls(metrics, "dropped") == [(1, {**tags, "reason": "error"})]
+
+
+def test_delegator_clients_share_one_worker_per_secondary() -> None:
+    with override_config(_delegator(SINGLE, SINGLE_DB1)):
+        a = get_client("a")
+        b = get_client("b", decode_responses=False)
+    # One worker keeps the order of their writes to the secondary.
+    assert a._secondaries[0].worker is b._secondaries[0].worker
+
+
+@pytest.mark.parametrize(
+    "patched,call,count",
+    [
+        ("redis.StrictRedis.execute_command", lambda c: c.incr("n"), 1),
+        (
+            "redis.client.Pipeline._execute_pipeline",
+            lambda c: c.pipeline(transaction=False).incr("n").incr("m").execute(),
+            2,
+        ),
+    ],
+    ids=["command", "pipeline"],
+)
+def test_delegator_counts_writes_the_primary_may_have_run(
+    metrics: RecordingMetrics,
+    patched: str,
+    call: Callable[[RedisClient], Any],
+    count: int,
+) -> None:
+    primary = {**SINGLE, "client_args": {"_retries": 0}}
+    client = _delegator_metrics(metrics, primary=primary)
+    with mock.patch(patched, side_effect=redis.TimeoutError()):
+        with pytest.raises(redis.TimeoutError):
+            call(client)
+    _drain()
+    assert _plain_db1().exists("n", "m") == 0
+    assert _delegator_calls(metrics, "dropped") == [
+        (count, {"use_case": "uc", "secondary": "secondary", "reason": "unconfirmed"})
+    ]
+
+
+def test_delegator_mirrors_writes_between_watch_and_multi(
+    metrics: RecordingMetrics,
+) -> None:
+    client = _delegator_metrics(metrics)
+    with client.pipeline() as pipe:
+        pipe.watch("k")
+        # Sent at once, on the connection redis-py keeps for the `WATCH`.
+        assert pipe.set("w", "1") is True
+        pipe.multi()
+        pipe.set("k", "2")
+        assert pipe.execute() == [True]
+    _drain()
+    assert _plain_db1().mget("w", "k") == [b"1", b"2"]
+
+
+def test_delegator_refuses_blocking_commands(builds: _BuildCounter) -> None:
+    with override_config(_delegator(SINGLE, SINGLE_DB1)):
+        client = get_client("test")
+        with pytest.raises(UnsupportedCommandError):
+            client.blpop("l", timeout=1)
+    assert builds.calls == 0
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        ("MSET", "a", "1", "b", "2"),
+        ("EVAL", "return redis.call('set', 'e', '1')", 0),
+    ],
+    ids=["cross-slot", "no-keys"],
+)
+def test_delegator_drops_cross_slot_units_for_a_cluster_secondary(
+    metrics: RecordingMetrics, held_workers: threading.Event, args: tuple[Any, ...]
+) -> None:
+    client = _delegator_metrics(metrics, secondary=CLUSTER)
+    client.execute_command(*args)
+    client.set("{a}ok", "1", ex=100)
+    # Both units are queued before the worker sends anything, so they would
+    # share a batch.
+    held_workers.set()
+    _drain()
+    plain = _plain_cluster()
+    assert plain.get("{a}ok") == b"1"
+    assert [plain.exists(key) for key in ("a", "b", "e")] == [0, 0, 0]
+    assert _delegator_calls(metrics, "dropped") == [
+        (1, {"use_case": "uc", "secondary": "secondary", "reason": "crossslot"})
+    ]
+
+
+class _StrKey(str, enum.Enum):
+    A = "{x}1"
+
+
+@pytest.mark.parametrize(
+    "key",
+    [
+        "k",
+        "{x}1",
+        b"{x}1",
+        memoryview(b"{x}1"),
+        7,
+        1.5,
+        _StrKey.A,
+        "{}x",
+        "{}{x}",
+        "{x",
+        "x}{y}",
+        "ключ{x}",
+    ],
+    ids=[
+        "str",
+        "str-tag",
+        "bytes",
+        "memoryview",
+        "int",
+        "float",
+        "str-enum",
+        "empty-tag",
+        "empty-then-tag",
+        "open-brace",
+        "close-then-tag",
+        "non-ascii",
+    ],
+)
+def test_key_slot_is_the_slot_of_redis(key: Any) -> None:
+    # A plain client encodes the key as redis-py sends it.
+    slot = redis.StrictRedis(port=CLUSTER_PORT).execute_command("CLUSTER KEYSLOT", key)
+    assert redis_client_module._key_slot(key) == slot
+
+
+def test_delegator_metrics(
+    metrics: RecordingMetrics, held_workers: threading.Event
+) -> None:
+    client = _delegator_metrics(metrics)
+    assert client.set("k", "v", ex=60)
+    # So that the worker's metrics come after the client's
+    held_workers.set()
+    _drain()
+    use_case = {"use_case": "uc", "secondary": "secondary"}
+    secondary = {"secondary": "secondary"}
+    assert [
+        (call.type, call.name, call.value, call.tags)
+        for call in metrics.calls
+        if call.type != "timing" and not call.name.startswith("redis.client.ttl.")
+    ] == [
+        (
+            "gauge",
+            "redis.delegator.config",
+            1.0,
+            {"use_case": "uc", "primary": "primary", "secondary": "secondary"},
+        ),
+        (
+            "increment",
+            "redis.client.command",
+            1,
+            {
+                "use_case": "uc",
+                "cluster": "default",
+                "kind": "delegator",
+                "command": "SET",
+                "pipeline": "false",
+            },
+        ),
+        ("increment", "redis.delegator.secondary.enqueued", 1, use_case),
+        ("increment", "redis.delegator.secondary.written", 1, use_case),
+        ("gauge", "redis.delegator.secondary.queue_depth", 0, secondary),
+    ]
+    [lag] = [call for call in metrics.calls if call.name.endswith(".lag")]
+    assert lag.type == "timing"
+    assert lag.tags == secondary
+    assert lag.value >= 0
