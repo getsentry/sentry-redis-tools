@@ -2,24 +2,24 @@ from __future__ import annotations
 
 import random
 import time
-from typing import Any, Callable, Optional
+from typing import Any, Callable, override
 
-from sentry_redis_tools.clients import StrictRedis
+from redis.client import Pipeline
 from redis.exceptions import (
     ConnectionError,
     ReadOnlyError,
     TimeoutError,
 )
 
+from sentry_redis_tools.clients import StrictRedis
+
 
 def _sentry_wrap_with_retry(
-    get_wrapped_fn: Callable[[], Any], client_self: Optional[FailoverRedis] = None
-) -> Any:
-    def wrapper(*args: Any, **kwargs: Any) -> Any:
-        slf = client_self
-        if slf is None:
-            slf = args[0]
-        assert slf is not None
+    get_wrapped_fn: Callable[[], Callable[..., object]],
+) -> Callable[..., Any]:
+    def wrapper(*args: object, **kwargs: object) -> object:
+        slf = args[0]
+        assert isinstance(slf, FailoverRedis)
 
         retries = 0
         while True:
@@ -52,7 +52,7 @@ def _sentry_wrap_with_retry(
     return wrapper
 
 
-class FailoverRedis(StrictRedis):  # type: ignore
+class FailoverRedis(StrictRedis):
     """
     Single host redis client implementation with retry logic intended to
     survive failover events. Retry logic uses capped exponential backoff with
@@ -96,13 +96,13 @@ class FailoverRedis(StrictRedis):  # type: ignore
 
     def __init__(
         self,
-        *args: Any,
+        *args: object,
         _retries: int = 10,
         _backoff_min: float = 0.2,
         _backoff_max: float = 5,
         _backoff_multiplier: float = 2,
-        **kwargs: Any,
-    ):
+        **kwargs: object,
+    ) -> None:
         if _retries < 0:
             raise ValueError(
                 f"Number of retries must non negative integer: _retries={_retries}"
@@ -130,10 +130,13 @@ class FailoverRedis(StrictRedis):  # type: ignore
 
     execute_command = _sentry_wrap_with_retry(lambda: StrictRedis.execute_command)
 
-    def pipeline(self, *args: Any, **kwargs: Any) -> Any:
+    @override
+    def pipeline(self, *args: object, **kwargs: object) -> Pipeline:
         """
         Returns a standard redis-py Pipeline. execute() is not retried: the
         underlying Pipeline unconditionally clears its command list after
         running, so a retry would silently execute nothing.
         """
-        return StrictRedis.pipeline(self, *args, **kwargs)
+        pipe = StrictRedis.pipeline(self, *args, **kwargs)
+        assert isinstance(pipe, Pipeline)
+        return pipe

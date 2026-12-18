@@ -11,10 +11,11 @@ from typing import (
     Sequence,
     Tuple,
     Union,
+    override,
 )
 
-from sentry_redis_tools.metrics import Metrics
 from sentry_redis_tools.clients import BlasterClient, RedisCluster, StrictRedis
+from sentry_redis_tools.metrics import Metrics
 
 Hash = int
 Timestamp = int
@@ -278,11 +279,12 @@ class RedisCardinalityLimiter(CardinalityLimiter):
                 for time_bucket in request.quota.iter_window(timestamp)
             ]
         else:
-            return []
+            return ()
 
     def _get_set_cardinality_sample_factor(self) -> float:
         return self.num_shards / self.num_physical_shards
 
+    @override
     def check_within_quotas(
         self, requests: Sequence[RequestedQuota], timestamp: Optional[Timestamp] = None
     ) -> Tuple[Timestamp, Sequence[GrantedQuota]]:
@@ -372,6 +374,7 @@ class RedisCardinalityLimiter(CardinalityLimiter):
 
         return timestamp, grants
 
+    @override
     def use_quotas(
         self,
         grants: Sequence[GrantedQuota],
@@ -421,6 +424,7 @@ class RedisClusterBackend(RedisBackend):
     def __init__(self, client: RedisCluster) -> None:
         self.client = client
 
+    @override
     def run_check_within_quotas(
         self, unit_keys_to_get: Sequence[str], set_keys_to_count: Sequence[str]
     ) -> Tuple[Mapping[str, int], Mapping[str, int]]:
@@ -438,11 +442,17 @@ class RedisClusterBackend(RedisBackend):
             for _ in range(len(unit_keys_to_get)):
                 unit_keys_results.append(next(results))
 
-            unit_keys = dict(zip(unit_keys_to_get, unit_keys_results))
-            set_counts = dict(zip(set_keys_to_count, results))
+            unit_keys = {
+                key: int(bool(value))
+                for key, value in zip(unit_keys_to_get, unit_keys_results)
+            }
+            set_counts = {
+                key: int(count) for key, count in zip(set_keys_to_count, results)
+            }
 
         return unit_keys, set_counts
 
+    @override
     def run_use_quotas(
         self,
         unit_keys_to_set: Mapping[str, int],
@@ -470,20 +480,26 @@ class RedisBlasterBackend(RedisBackend):
     def __init__(self, client: BlasterClient) -> None:
         self.client = client
 
+    @override
     def run_check_within_quotas(
         self, unit_keys_to_get: Sequence[str], set_keys_to_count: Sequence[str]
     ) -> Tuple[Mapping[str, int], Mapping[str, int]]:
         with self.client.map() as client:
-
             mget_result = client.mget(unit_keys_to_get)
 
             scard_results = [client.scard(key) for key in set_keys_to_count]
 
-        unit_keys = dict(zip(unit_keys_to_get, mget_result.value))
-        set_counts = dict(zip(set_keys_to_count, (p.value for p in scard_results)))
+        unit_keys = {
+            key: int(bool(value))
+            for key, value in zip(unit_keys_to_get, mget_result.value)
+        }
+        set_counts = {
+            key: int(p.value) for key, p in zip(set_keys_to_count, scard_results)
+        }
 
         return unit_keys, set_counts
 
+    @override
     def run_use_quotas(
         self,
         unit_keys_to_set: Mapping[str, int],

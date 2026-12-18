@@ -1,14 +1,12 @@
 from contextlib import ExitStack
 from typing import Any, Callable, Iterator
+from unittest import mock
 
 import pytest
-
 from redis.exceptions import ConnectionError, ReadOnlyError, TimeoutError
 
-from sentry_redis_tools import get_client, override_config
+from sentry_redis_tools import RedisClient, get_client, override_config
 from sentry_redis_tools.failover_redis import FailoverRedis
-
-from unittest import mock
 
 
 @pytest.fixture(params=["direct", "get_client"])
@@ -18,8 +16,8 @@ def make_client(request: pytest.FixtureRequest) -> Iterator[Callable[..., Any]]:
     with the same arguments in `client_args`.
     """
     with ExitStack() as stack:
-
-        def make(**client_args: Any) -> Any:
+        # Any: redis-py keyword arguments
+        def make(**client_args: Any) -> FailoverRedis | RedisClient:  # noqa: ANN401
             if request.param == "direct":
                 return FailoverRedis(**client_args)
             cluster = {
