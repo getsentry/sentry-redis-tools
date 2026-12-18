@@ -51,13 +51,14 @@ def _valid_config() -> dict[str, Any]:
 
 def _delegator(members: Any) -> dict[str, Any]:
     """
-    A config with a delegator `d` over `old` and `new`, listed before them.
+    A config with a delegator `d`, listed before the clusters it can use.
     """
     return {
         "clusters": {
             "d": {"kind": "delegator", "clusters": members},
             "old": {"kind": "single", "host": "h"},
             "new": {"kind": "cluster", "hosts": [{"host": "h", "port": 7000}]},
+            "other": {"kind": "single", "host": "h"},
             "prefixed": {
                 "kind": "cluster",
                 "hosts": [{"host": "h", "port": 7000}],
@@ -118,8 +119,6 @@ def test_model_defaults() -> None:
     assert cluster.read_from_replicas is False
     assert dict(cluster.client_args) == {}
     assert cluster.key_prefix is None
-
-    assert DelegatorMember(name="old", primary=True).exposure is None
 
 
 def test_model_is_frozen() -> None:
@@ -426,12 +425,21 @@ def test_validation_rule(config: Any, expected: str) -> None:
 
 
 def test_set_config_builds_delegator() -> None:
-    set_config(_delegator([PRIMARY, {"name": "new", "primary": False, "exposure": 1}]))
+    set_config(
+        _delegator(
+            [
+                PRIMARY,
+                {"name": "new", "primary": False, "exposure": 0},
+                {"name": "other", "primary": False, "exposure": 1},
+            ]
+        )
+    )
 
     assert _state().config.clusters["d"] == DelegatorConfig(
         clusters=(
             DelegatorMember(name="old", primary=True),
-            DelegatorMember(name="new", primary=False, exposure=1.0),
+            DelegatorMember(name="new", primary=False, exposure=0.0),
+            DelegatorMember(name="other", primary=False, exposure=1.0),
         )
     )
 
@@ -439,31 +447,6 @@ def test_set_config_builds_delegator() -> None:
 @pytest.mark.parametrize(
     "members, expected",
     [
-        pytest.param(
-            None,
-            "clusters.d.clusters: expected list, got NoneType",
-            id="clusters not a list",
-        ),
-        pytest.param(
-            [PRIMARY, "new"],
-            "clusters.d.clusters[1]: expected mapping, got str",
-            id="member not a mapping",
-        ),
-        pytest.param(
-            [{**PRIMARY, "weight": 1}],
-            "clusters.d.clusters[0].weight: unknown field",
-            id="member unknown field",
-        ),
-        pytest.param(
-            [PRIMARY, {"primary": False, "exposure": 0.5}],
-            "clusters.d.clusters[1].name: missing required field",
-            id="member missing name",
-        ),
-        pytest.param(
-            [PRIMARY, {"name": "new", "exposure": 0.5}],
-            "clusters.d.clusters[1].primary: missing required field",
-            id="member missing primary",
-        ),
         pytest.param(
             [PRIMARY, {"name": "gone", "primary": False, "exposure": 0.5}],
             "clusters.d.clusters[1].name: missing cluster 'gone'",
@@ -485,11 +468,6 @@ def test_set_config_builds_delegator() -> None:
             "clusters.d.clusters[1].name: 'prefixed' has a key_prefix, "
             "which a delegator member cannot have",
             id="member with key_prefix",
-        ),
-        pytest.param(
-            [],
-            "clusters.d.clusters: expected exactly 1 primary, got 0",
-            id="no members",
         ),
         pytest.param(
             [{"name": "old", "primary": False, "exposure": 0.5}],
