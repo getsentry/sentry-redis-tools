@@ -375,6 +375,8 @@ def _parse_delegator(
                     f"{member_path}.exposure: expected a number from 0.0 to 1.0, "
                     f"got {exposure!r}"
                 )
+            else:
+                member["exposure"] = float(exposure)
 
     if "clusters" in values:
         primaries = sum(1 for member in members if member.get("primary") is True)
@@ -385,14 +387,5 @@ def _parse_delegator(
     if len(problems) > before:
         return None
     return DelegatorConfig(
-        clusters=tuple(
-            DelegatorMember(
-                name=member["name"],
-                primary=member["primary"],
-                exposure=(
-                    None if member["exposure"] is None else float(member["exposure"])
-                ),
-            )
-            for member in members
-        )
+        clusters=tuple(DelegatorMember(**member) for member in members)
     )
