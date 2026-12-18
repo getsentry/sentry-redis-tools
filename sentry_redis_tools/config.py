@@ -378,7 +378,7 @@ def _parse_delegator(
             else:
                 member["exposure"] = float(exposure)
 
-    if "clusters" in values:
+    if "clusters" in values and all("primary" in member for member in members):
         primaries = sum(1 for member in members if member.get("primary") is True)
         if primaries != 1:
             problems.append(
