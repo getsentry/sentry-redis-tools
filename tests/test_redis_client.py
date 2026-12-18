@@ -19,6 +19,7 @@ from sentry_redis_tools import (
     RedisClientPipeline,
     RedisClientScript,
     RedisClusterClient,
+    SentryRedisToolsError,
     StrictRedisClient,
     UnknownUseCaseError,
     UnsupportedCommandError,
@@ -160,6 +161,23 @@ def test_kind_of_client() -> None:
     assert isinstance(single, RedisClient)
     assert isinstance(cluster, RedisClient)
     assert isinstance(single, redis.StrictRedis)
+
+
+def test_delegator_has_no_client_yet(builds: _BuildCounter) -> None:
+    config = {
+        "routes": {"moving": "d"},
+        "clusters": {
+            "default": SINGLE,
+            "d": {
+                "kind": "delegator",
+                "clusters": [{"name": "default", "primary": True}],
+            },
+        },
+    }
+    with override_config(config):
+        with pytest.raises(SentryRedisToolsError, match="delegator 'd'"):
+            get_client("moving")
+    assert builds.calls == 0
 
 
 def test_str_enum_use_case_shares_the_client() -> None:
