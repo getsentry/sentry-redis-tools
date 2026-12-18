@@ -360,7 +360,9 @@ def _parse_delegator(
 
         exposure = member.get("exposure")
         if member.get("primary") is True and exposure is not None:
-            problems.append(f"{member_path}.exposure: only secondaries have one")
+            problems.append(
+                f"{member_path}.exposure: only secondaries have an exposure"
+            )
         elif member.get("primary") is False:
             if exposure is None:
                 problems.append(f"{member_path}.exposure: missing on a secondary")

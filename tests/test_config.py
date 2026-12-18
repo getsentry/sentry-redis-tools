@@ -503,7 +503,7 @@ def test_set_config_builds_delegator() -> None:
         ),
         pytest.param(
             [{**PRIMARY, "exposure": 1.0}],
-            "clusters.d.clusters[0].exposure: only secondaries have one",
+            "clusters.d.clusters[0].exposure: only secondaries have an exposure",
             id="exposure on the primary",
         ),
         pytest.param(
