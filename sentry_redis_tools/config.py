@@ -358,12 +358,13 @@ def _parse_delegator(
                 problems.append(f"{member_path}.name: {name!r} is listed twice")
             seen.add(name)
 
+        primary = member.get("primary")
         exposure = member.get("exposure")
-        if member.get("primary") is True and exposure is not None:
+        if primary is True and exposure is not None:
             problems.append(
                 f"{member_path}.exposure: only secondaries have an exposure"
             )
-        elif member.get("primary") is False:
+        elif primary is False:
             if exposure is None:
                 problems.append(f"{member_path}.exposure: missing on a secondary")
             elif (
@@ -379,7 +380,7 @@ def _parse_delegator(
                 member["exposure"] = float(exposure)
 
     if "clusters" in values and all("primary" in member for member in members):
-        primaries = sum(1 for member in members if member.get("primary") is True)
+        primaries = sum(1 for member in members if member["primary"])
         if primaries != 1:
             problems.append(
                 f"{path}.clusters: expected exactly 1 primary, got {primaries}"
