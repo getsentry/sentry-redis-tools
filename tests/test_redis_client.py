@@ -1856,6 +1856,20 @@ def test_delegator_counts_commands_that_fail_on_the_secondary(
     assert _delegator_calls(metrics, "dropped") == [(1, {**tags, "reason": "error"})]
 
 
+def test_delegator_records_its_config_outside_the_cache_lock() -> None:
+    held: list[bool] = []
+
+    class SlowMetrics(RecordingMetrics):
+        def gauge(self, *args: Any, **kwargs: Any) -> None:
+            held.append(redis_client_module._cache_lock.locked())
+
+    set_config(_delegator(SINGLE, SINGLE_DB1), metrics=SlowMetrics())
+    get_client("uc")
+    get_client("uc")
+    # Once, for the call that built the client
+    assert held == [False]
+
+
 def test_delegator_clients_share_one_worker_per_secondary() -> None:
     with override_config(_delegator(SINGLE, SINGLE_DB1)):
         a = get_client("a")

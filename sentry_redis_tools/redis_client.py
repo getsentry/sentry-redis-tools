@@ -1234,10 +1234,16 @@ def get_client(use_case: str, *, decode_responses: bool = True) -> RedisClient:
 
         key = (name, decode_responses)
         client = _clients.get(key)
-        if client is None:
-            client = _build_client(state, name, cluster_name, decode_responses)
-            _clients[key] = client
-        return client
+        if client is not None:
+            return client
+        client = _build_client(state, name, cluster_name, decode_responses)
+        _clients[key] = client
+
+    # Outside the lock, so that a slow metrics backend does not block other callers
+    cluster = state.config.clusters[cluster_name]
+    if state.metrics is not None and isinstance(cluster, DelegatorConfig):
+        _record_exposures(state.metrics, name, cluster)
+    return client
 
 
 def _build_client(
@@ -1263,7 +1269,7 @@ def _build_client(
             use_case,
             cluster_name,
             _get_backing(primary.name, primary_config, decode_responses),
-            secondaries=_build_secondaries(state, use_case, cluster, primary.name),
+            secondaries=_build_secondaries(state, cluster),
             **options,
         )
 
@@ -1292,7 +1298,7 @@ def _member(state: _config._State, name: str) -> ClusterConfig:
 
 
 def _build_secondaries(
-    state: _config._State, use_case: str, delegator: DelegatorConfig, primary: str
+    state: _config._State, delegator: DelegatorConfig
 ) -> list[_Secondary]:
     """
     Build the secondaries of a delegator. Call with `_cache_lock` held.
@@ -1315,14 +1321,21 @@ def _build_secondaries(
             )
             _workers[member.name] = worker
         secondaries.append(_Secondary(worker, member.exposure))
-        if state.metrics is not None:
-            state.metrics.gauge(
+    return secondaries
+
+
+def _record_exposures(
+    metrics: Metrics, use_case: str, delegator: DelegatorConfig
+) -> None:
+    [primary] = [member for member in delegator.clusters if member.primary]
+    for member in delegator.clusters:
+        if member.exposure is not None:
+            metrics.gauge(
                 "redis.delegator.config",
                 member.exposure,
                 tags={
                     "use_case": use_case,
-                    "primary": primary,
+                    "primary": primary.name,
                     "secondary": member.name,
                 },
             )
-    return secondaries
