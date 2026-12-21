@@ -19,6 +19,8 @@ from sentry_redis_tools import (
     set_config,
 )
 from sentry_redis_tools.config import (
+    DelegatorConfig,
+    DelegatorMember,
     HostConfig,
     RedisClusterConfig,
     SingleClusterConfig,
@@ -45,6 +47,28 @@ def _valid_config() -> dict[str, Any]:
             },
         },
     }
+
+
+def _delegator(members: Any) -> dict[str, Any]:
+    """
+    A config with a delegator `d`, listed before the clusters it can use.
+    """
+    return {
+        "clusters": {
+            "d": {"kind": "delegator", "clusters": members},
+            "old": {"kind": "single", "host": "h"},
+            "new": {"kind": "cluster", "hosts": [{"host": "h", "port": 7000}]},
+            "other": {"kind": "single", "host": "h"},
+            "prefixed": {
+                "kind": "cluster",
+                "hosts": [{"host": "h", "port": 7000}],
+                "key_prefix": "p:",
+            },
+        }
+    }
+
+
+PRIMARY = {"name": "old", "primary": True}
 
 
 def _problems(config: Any, **kwargs: Any) -> list[str]:
@@ -247,18 +271,6 @@ def test_several_problems_raise_one_error() -> None:
             id="unknown kind",
         ),
         pytest.param(
-            {
-                "clusters": {
-                    "a": {
-                        "kind": "delegator",
-                        "clusters": [{"name": "b", "primary": True}],
-                    }
-                }
-            },
-            "clusters.a.kind: unknown kind 'delegator'",
-            id="delegator kind",
-        ),
-        pytest.param(
             {"clusters": {"a": {"kind": "single", "host": "h", "hosts": []}}},
             "clusters.a.hosts: unknown field",
             id="single unknown field",
@@ -410,6 +422,86 @@ def test_several_problems_raise_one_error() -> None:
 )
 def test_validation_rule(config: Any, expected: str) -> None:
     assert _problems(config) == [expected]
+
+
+def test_set_config_builds_delegator() -> None:
+    set_config(
+        _delegator(
+            [
+                PRIMARY,
+                {"name": "new", "primary": False, "exposure": 0},
+                {"name": "other", "primary": False, "exposure": 1},
+            ]
+        )
+    )
+
+    assert _state().config.clusters["d"] == DelegatorConfig(
+        clusters=(
+            DelegatorMember(name="old", primary=True),
+            DelegatorMember(name="new", primary=False, exposure=0.0),
+            DelegatorMember(name="other", primary=False, exposure=1.0),
+        )
+    )
+
+
+@pytest.mark.parametrize(
+    "members, expected",
+    [
+        pytest.param(
+            [PRIMARY, {"name": "gone", "primary": False, "exposure": 0.5}],
+            "clusters.d.clusters[1].name: missing cluster 'gone'",
+            id="member missing",
+        ),
+        pytest.param(
+            [PRIMARY, {"name": "d", "primary": False, "exposure": 0.5}],
+            "clusters.d.clusters[1].name: 'd' is a delegator, "
+            "delegators cannot be nested",
+            id="member nested",
+        ),
+        pytest.param(
+            [PRIMARY, {"name": "old", "primary": False, "exposure": 0.5}],
+            "clusters.d.clusters[1].name: 'old' is listed twice",
+            id="member listed twice",
+        ),
+        pytest.param(
+            [PRIMARY, {"name": "prefixed", "primary": False, "exposure": 0.5}],
+            "clusters.d.clusters[1].name: 'prefixed' has a key_prefix, "
+            "which a delegator member cannot have",
+            id="member with key_prefix",
+        ),
+        pytest.param(
+            [{"name": "old", "primary": False, "exposure": 0.5}],
+            "clusters.d.clusters: expected exactly 1 primary, got 0",
+            id="zero primaries",
+        ),
+        pytest.param(
+            [PRIMARY, {"name": "new", "primary": True}],
+            "clusters.d.clusters: expected exactly 1 primary, got 2",
+            id="several primaries",
+        ),
+        pytest.param(
+            [{**PRIMARY, "exposure": 1.0}],
+            "clusters.d.clusters[0].exposure: only secondaries have an exposure",
+            id="exposure on the primary",
+        ),
+        pytest.param(
+            [PRIMARY, {"name": "new", "primary": False}],
+            "clusters.d.clusters[1].exposure: missing on a secondary",
+            id="exposure missing",
+        ),
+        *[
+            pytest.param(
+                [PRIMARY, {"name": "new", "primary": False, "exposure": exposure}],
+                "clusters.d.clusters[1].exposure: expected a number "
+                f"from 0.0 to 1.0, got {exposure!r}",
+                id=f"exposure {exposure!r}",
+            )
+            for exposure in (1.5, -0.1, True, "0.5", float("nan"))
+        ],
+    ],
+)
+def test_delegator_validation_rule(members: Any, expected: str) -> None:
+    assert _problems(_delegator(members)) == [expected]
 
 
 def test_no_default_cluster_is_valid() -> None:
