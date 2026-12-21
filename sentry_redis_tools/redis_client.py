@@ -950,14 +950,14 @@ class _Worker:
             replies = iter(pipe.execute(raise_on_error=False))
         except Exception:
             for unit in units:
-                self._count(unit.use_case, "dropped", len(unit.commands), "error")
+                self.count(unit.use_case, "dropped", len(unit.commands), "error")
         else:
             for unit in units:
                 failed = sum(
                     isinstance(next(replies), Exception) for _ in unit.commands
                 )
-                self._count(unit.use_case, "written", len(unit.commands) - failed)
-                self._count(unit.use_case, "dropped", failed, "error")
+                self.count(unit.use_case, "written", len(unit.commands) - failed)
+                self.count(unit.use_case, "dropped", failed, "error")
             if self._metrics is not None:
                 self._metrics.timing(
                     "redis.delegator.secondary.lag",
@@ -972,25 +972,18 @@ class _Worker:
                 tags={"secondary": self.name},
             )
 
-    def _count(
+    def count(
         self, use_case: str, name: str, value: int, reason: Optional[str] = None
     ) -> None:
-        if value and self._metrics is not None:
-            _count_secondary(self._metrics, name, value, use_case, self.name, reason)
-
-
-def _count_secondary(
-    metrics: Metrics,
-    name: str,
-    value: int,
-    use_case: str,
-    secondary: str,
-    reason: Optional[str],
-) -> None:
-    tags = {"use_case": use_case, "secondary": secondary}
-    if reason is not None:
-        tags["reason"] = reason
-    metrics.increment(f"redis.delegator.secondary.{name}", value, tags=tags)
+        """
+        Count writes for this secondary, including those that were never queued
+        """
+        if not value or self._metrics is None:
+            return
+        tags = {"use_case": use_case, "secondary": self.name}
+        if reason is not None:
+            tags["reason"] = reason
+        self._metrics.increment(f"redis.delegator.secondary.{name}", value, tags=tags)
 
 
 class _Secondary(NamedTuple):
@@ -1075,45 +1068,31 @@ class DelegatorClient(RedisClient):
         ]
         if not writes:
             return
-        for secondary in self._secondaries:
+        for worker, exposure in self._secondaries:
             # Keyless writes count as slot 0.
             selected = [
                 (args, slots)
                 for args, slots in writes
-                if _selected(slots[0] if slots else 0, secondary.exposure)
+                if _selected(slots[0] if slots else 0, exposure)
             ]
-            self._count("skipped", len(writes) - len(selected), secondary)
+            worker.count(self.use_case, "skipped", len(writes) - len(selected))
             if not selected:
                 continue
-            if secondary.worker.is_cluster and any(
-                len(set(slots)) != 1 for _, slots in selected
-            ):
+            if worker.is_cluster and any(len(set(slots)) != 1 for _, slots in selected):
                 # A cluster rejects these, and on some redis-py versions fails
                 # the whole batch.
-                self._count("dropped", len(selected), secondary, "crossslot")
+                worker.count(self.use_case, "dropped", len(selected), "crossslot")
                 continue
             if dropped is not None:
-                self._count("dropped", len(selected), secondary, dropped)
+                worker.count(self.use_case, "dropped", len(selected), dropped)
                 continue
             unit = _Unit(
                 self.use_case, [args for args, _ in selected], time.monotonic()
             )
-            if secondary.worker.put(unit):
-                self._count("enqueued", len(selected), secondary)
+            if worker.put(unit):
+                worker.count(self.use_case, "enqueued", len(selected))
             else:
-                self._count("dropped", len(selected), secondary, "queue_full")
-
-    def _count(
-        self,
-        name: str,
-        value: int,
-        secondary: _Secondary,
-        reason: Optional[str] = None,
-    ) -> None:
-        if value and self._metrics is not None:
-            _count_secondary(
-                self._metrics, name, value, self.use_case, secondary.worker.name, reason
-            )
+                worker.count(self.use_case, "dropped", len(selected), "queue_full")
 
 
 class StrictDelegatorClient(DelegatorClient, StrictRedisClient):
