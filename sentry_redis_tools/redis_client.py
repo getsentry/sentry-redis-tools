@@ -74,7 +74,7 @@ from sentry_redis_tools.errors import (
 )
 from sentry_redis_tools.failover_redis import FailoverRedis
 from sentry_redis_tools.metrics import Metrics
-from sentry_redis_tools.retrying_cluster import RetryingRedisCluster
+from sentry_redis_tools.retrying_cluster import ClusterError, RetryingRedisCluster
 from sentry_redis_tools.ttl import Violation, check_unit
 
 try:
@@ -849,6 +849,12 @@ _QUEUE_SIZE = 10_000
 _BATCH_SIZE = 100
 
 
+def _unconfirmed(reply: object) -> bool:
+    # redis-py-cluster gives up on a command that keeps timing out with a plain
+    # ClusterError. Not its subclass ClusterDownError: there the command did not run.
+    return isinstance(reply, _UNCONFIRMED) or type(reply) is ClusterError
+
+
 class _Unit(NamedTuple):
     """
     The mirrored writes of one call, queued and dropped together
@@ -1023,8 +1029,9 @@ class DelegatorClient(RedisClient):
     ) -> Any:
         try:
             reply = super()._send(entry, args, kwargs)
-        except _UNCONFIRMED:
-            self._mirror([(entry, args)], dropped="unconfirmed")
+        except Exception as e:
+            if _unconfirmed(e):
+                self._mirror([(entry, args)], dropped="unconfirmed")
             raise
         self._mirror([(entry, args)])
         return reply
@@ -1037,11 +1044,12 @@ class DelegatorClient(RedisClient):
     ) -> list[Any]:
         try:
             replies = super()._send_pipeline(commands, transaction, send)
-        except _UNCONFIRMED:
-            self._mirror(
-                [(command.entry, command.sent_args) for command in commands],
-                dropped="unconfirmed",
-            )
+        except Exception as e:
+            if _unconfirmed(e):
+                self._mirror(
+                    [(command.entry, command.sent_args) for command in commands],
+                    dropped="unconfirmed",
+                )
             raise
         self._mirror(
             [
@@ -1049,6 +1057,15 @@ class DelegatorClient(RedisClient):
                 for command, reply in zip(commands, replies)
                 if not isinstance(reply, Exception)
             ]
+        )
+        # A cluster pipeline gives these errors as replies instead of raising them
+        self._mirror(
+            [
+                (command.entry, command.sent_args)
+                for command, reply in zip(commands, replies)
+                if _unconfirmed(reply)
+            ],
+            dropped="unconfirmed",
         )
         return replies
 
