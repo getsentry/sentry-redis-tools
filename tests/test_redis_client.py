@@ -1805,6 +1805,7 @@ def test_delegator_mirrors_nothing_when_the_primary_fails(
     _drain()
     assert _plain_db1().exists("s") == 0
     assert _delegator_calls(metrics, "enqueued") == []
+    assert _delegator_calls(metrics, "dropped") == []
 
 
 def test_delegator_does_not_mirror_reads(metrics: RecordingMetrics) -> None:
@@ -2023,6 +2024,8 @@ def test_delegator_mirrors_writes_between_watch_and_multi(
         assert pipe.execute() == [True]
     _drain()
     assert _plain_db1().mget("w", "k") == [b"1", b"2"]
+    # Each once: the write after `MULTI` is not also mirrored when it is queued.
+    assert [value for value, _ in _delegator_calls(metrics, "enqueued")] == [1, 1]
 
 
 def test_delegator_refuses_blocking_commands(builds: _BuildCounter) -> None:

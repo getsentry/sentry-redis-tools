@@ -258,13 +258,10 @@ class DelegatorClient(RedisClient):
     def _send(
         self, entry: CommandInfo, args: tuple[Any, ...], kwargs: Mapping[str, Any]
     ) -> Any:
-        try:
-            reply = super()._send(entry, args, kwargs)
-        except Exception as e:
-            if _unconfirmed(e):
-                self._mirror([(entry, args)], dropped="unconfirmed")
-            raise
-        self._mirror([(entry, args)])
+        send = super()._send
+        [reply] = self._send_mirrored(
+            [(entry, args)], lambda: [send(entry, args, kwargs)]
+        )
         return reply
 
     def _send_pipeline(
@@ -273,16 +270,32 @@ class DelegatorClient(RedisClient):
         transaction: bool,
         send: Callable[[], list[Any]],
     ) -> list[Any]:
-        sent = [(command.entry, command.sent_args) for command in commands]
+        send_pipeline = super()._send_pipeline
+        return self._send_mirrored(
+            [(command.entry, command.sent_args) for command in commands],
+            lambda: send_pipeline(commands, transaction, send),
+        )
+
+    def _send_mirrored(
+        self,
+        commands: Sequence[tuple[CommandInfo, tuple[Any, ...]]],
+        send: Callable[[], list[Any]],
+    ) -> list[Any]:
+        """
+        Call `send`, which returns one reply for each command, and mirror the
+        writes that succeeded
+        """
         try:
-            replies = super()._send_pipeline(commands, transaction, send)
+            replies = send()
         except Exception as e:
             if _unconfirmed(e):
-                self._mirror(sent, dropped="unconfirmed")
+                self._mirror(commands, dropped="unconfirmed")
             raise
-        ran = [c for c, reply in zip(sent, replies) if not isinstance(reply, Exception)]
+        ran = [
+            c for c, reply in zip(commands, replies) if not isinstance(reply, Exception)
+        ]
         # A cluster pipeline gives these errors as replies instead of raising them
-        unconfirmed = [c for c, reply in zip(sent, replies) if _unconfirmed(reply)]
+        unconfirmed = [c for c, reply in zip(commands, replies) if _unconfirmed(reply)]
         self._mirror(ran)
         self._mirror(unconfirmed, dropped="unconfirmed")
         return replies
@@ -359,17 +372,14 @@ class StrictDelegatorClientPipeline(DelegatorClientPipeline, StrictRedisClientPi
     """
 
     def execute_command(self, *args: Any, **kwargs: Any) -> Any:
-        try:
-            result = super().execute_command(*args, **kwargs)
-        except _UNCONFIRMED:
-            self._use_case_client._mirror(
-                [(lookup_command(args), tuple(args))], dropped="unconfirmed"
-            )
-            raise
-        if result is not self:
-            # Sent at once after WATCH, on the connection redis-py keeps for it.
-            self._use_case_client._mirror([(lookup_command(args), tuple(args))])
-        return result
+        send = super().execute_command
+        if not self.watching or self.explicit_transaction:
+            return send(*args, **kwargs)  # only queued: `execute` mirrors it
+        # After WATCH, redis-py sends at once, on the connection it keeps for it.
+        [reply] = self._use_case_client._send_mirrored(
+            [(lookup_command(args), tuple(args))], lambda: [send(*args, **kwargs)]
+        )
+        return reply
 
 
 class ClusterDelegatorClientPipeline(
