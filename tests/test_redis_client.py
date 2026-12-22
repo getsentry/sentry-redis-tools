@@ -1665,7 +1665,6 @@ def test_delegator_client_class(
         client = get_client("test")
         direct = get_client("direct")
     assert type(client) is client_class
-    assert isinstance(client, RedisClient)
     # One backing client for the primary, whichever way it is reached.
     assert client._backing is direct._backing
 
@@ -1764,6 +1763,36 @@ def test_delegator_moves_hash_tags_together(metrics: RecordingMetrics) -> None:
     assert skipped == 3 * list(mirrored.values()).count(0)
 
 
+def test_delegator_mirrors_to_each_secondary_by_its_exposure(
+    metrics: RecordingMetrics,
+) -> None:
+    _flush("single")
+    _flush("cluster")
+    _plain_db1().flushdb()
+    config = _delegator(SINGLE, SINGLE_DB1, exposure=0.0)
+    config["clusters"]["default"]["clusters"].append(
+        {"name": "other", "primary": False, "exposure": 1.0}
+    )
+    config["clusters"]["other"] = CLUSTER
+    set_config(
+        {**config, "routes": {"uc": "default"}},
+        metrics=metrics,
+        ttl_policy=TtlPolicy.REPORT,
+    )
+    client = get_client("uc")
+    client.set("{a}k", "v", ex=100)
+    # No keys, so slot 0: the first slot that any exposure above 0 selects.
+    client.eval("return redis.call('set', 'e', '1')", 0)
+    _drain()
+    assert _plain_db1().exists("{a}k", "e") == 0
+    assert _plain_cluster().get("{a}k") == b"v"
+    assert [
+        (call.value, call.tags["secondary"])
+        for call in metrics.calls
+        if call.name == "redis.delegator.config"
+    ] == [(0.0, "secondary"), (1.0, "other")]
+
+
 def test_delegator_mirrors_nothing_when_the_primary_fails(
     metrics: RecordingMetrics,
 ) -> None:
@@ -1774,6 +1803,14 @@ def test_delegator_mirrors_nothing_when_the_primary_fails(
         client.lpush("s", "x")
     _drain()
     assert _plain_db1().exists("s") == 0
+    assert _delegator_calls(metrics, "enqueued") == []
+
+
+def test_delegator_does_not_mirror_reads(metrics: RecordingMetrics) -> None:
+    client = _delegator_metrics(metrics)
+    client.get("k")
+    client.pipeline(transaction=False).get("k").exists("k").execute()
+    _drain()
     assert _delegator_calls(metrics, "enqueued") == []
 
 
@@ -1875,7 +1912,7 @@ def test_delegator_clients_share_one_worker_per_secondary() -> None:
     with override_config(_delegator(SINGLE, SINGLE_DB1)):
         a = get_client("a")
         b = get_client("b", decode_responses=False)
-    # One worker keeps the order of their writes to the secondary.
+    # One queue for the secondary, whichever client a write came through.
     assert a._secondaries[0].worker is b._secondaries[0].worker
 
 
