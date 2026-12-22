@@ -28,15 +28,16 @@ from sentry_redis_tools import (
     set_config,
 )
 from sentry_redis_tools import config as config_module
+from sentry_redis_tools import delegator as delegator_module
 from sentry_redis_tools import redis_client as redis_client_module
 from sentry_redis_tools.config import TtlPolicy
 from sentry_redis_tools.prefixed_client import PrefixedRedisClusterClient
 from sentry_redis_tools.metrics import Metrics
-from sentry_redis_tools.redis_client import (
+from sentry_redis_tools.delegator import (
     ClusterDelegatorClient,
-    QueuedCommand,
     StrictDelegatorClient,
 )
+from sentry_redis_tools.redis_client import QueuedCommand
 from sentry_redis_tools.retrying_cluster import ClusterError
 from tests.conftest import initialize_redis_cluster
 from tests.recording_metrics import MetricCall, RecordingMetrics
@@ -1641,13 +1642,13 @@ def held_workers(monkeypatch: pytest.MonkeyPatch) -> Iterator[threading.Event]:
     Workers wait for the event before they take anything from their queue
     """
     release = threading.Event()
-    run = redis_client_module._Worker._run
+    run = delegator_module._Worker._run
 
     def held(self: Any) -> None:
         release.wait()
         run(self)
 
-    monkeypatch.setattr(redis_client_module._Worker, "_run", held)
+    monkeypatch.setattr(delegator_module._Worker, "_run", held)
     yield release
     release.set()
 
@@ -1846,7 +1847,7 @@ def test_delegator_drops_a_whole_unit_when_the_queue_is_full(
     monkeypatch: pytest.MonkeyPatch,
     held_workers: threading.Event,
 ) -> None:
-    monkeypatch.setattr(redis_client_module, "_QUEUE_SIZE", 2)
+    monkeypatch.setattr(delegator_module, "_QUEUE_SIZE", 2)
     client = _delegator_metrics(metrics)
     assert client.set("first", "1", ex=100)
     # Takes the last place in the queue as one unit, though it has two commands.
@@ -1870,7 +1871,7 @@ def test_delegator_reports_the_queue_depth_after_each_batch(
     monkeypatch: pytest.MonkeyPatch,
     held_workers: threading.Event,
 ) -> None:
-    monkeypatch.setattr(redis_client_module, "_BATCH_SIZE", 1)
+    monkeypatch.setattr(delegator_module, "_BATCH_SIZE", 1)
     client = _delegator_metrics(metrics)
     client.set("a", "1", ex=100)
     client.set("b", "1", ex=100)
@@ -2106,13 +2107,13 @@ class _StrKey(str, enum.Enum):
 def test_key_slot_is_the_slot_of_redis(key: Any) -> None:
     # A plain client encodes the key as redis-py sends it.
     slot = redis.StrictRedis(port=CLUSTER_PORT).execute_command("CLUSTER KEYSLOT", key)
-    assert redis_client_module._key_slot(key) == slot
+    assert delegator_module._key_slot(key) == slot
 
 
 def test_selected_slots_are_spread_over_the_slot_range() -> None:
     # Cluster nodes own ranges of slots, so a low exposure must not select
     # only the first ones.
-    selected = [s for s in range(16384) if redis_client_module._selected(s, 0.01)]
+    selected = [s for s in range(16384) if delegator_module._selected(s, 0.01)]
     assert len(selected) == 164
     thirds = [sum(s * 3 // 16384 == third for s in selected) for third in range(3)]
     assert min(thirds) > 40
