@@ -912,7 +912,8 @@ def _build_client(
             StrictDelegatorClient,
         )
 
-        primary_config = _member(state, cluster.primary)
+        [primary] = [member for member in cluster.clusters if member.primary]
+        primary_config = _member(state, primary.name)
         client_class: type[DelegatorClient] = (
             ClusterDelegatorClient
             if isinstance(primary_config, RedisClusterConfig)
@@ -921,7 +922,7 @@ def _build_client(
         return client_class(
             use_case,
             cluster_name,
-            _get_backing(cluster.primary, primary_config, decode_responses),
+            _get_backing(primary.name, primary_config, decode_responses),
             secondaries=_build_secondaries(state, cluster),
             **options,
         )
@@ -959,32 +960,38 @@ def _build_secondaries(
     from sentry_redis_tools.delegator import _Secondary, _Worker
 
     secondaries = []
-    for name, exposure in delegator.secondaries.items():
-        worker = _workers.get(name)
+    for member in delegator.clusters:
+        if member.primary:
+            continue
+        # `set_config` requires an exposure on each secondary
+        assert member.exposure is not None
+        worker = _workers.get(member.name)
         if worker is None:
-            config = _member(state, name)
+            config = _member(state, member.name)
             worker = _Worker(
-                name,
+                member.name,
                 # Replies are only counted, so bytes save the decoding
-                _get_backing(name, config, False),
+                _get_backing(member.name, config, False),
                 isinstance(config, RedisClusterConfig),
                 state.metrics,
             )
-            _workers[name] = worker
-        secondaries.append(_Secondary(worker, exposure))
+            _workers[member.name] = worker
+        secondaries.append(_Secondary(worker, member.exposure))
     return secondaries
 
 
 def _record_exposures(
     metrics: Metrics, use_case: str, delegator: DelegatorConfig
 ) -> None:
-    for name, exposure in delegator.secondaries.items():
-        metrics.gauge(
-            "redis.delegator.config",
-            exposure,
-            tags={
-                "use_case": use_case,
-                "primary": delegator.primary,
-                "secondary": name,
-            },
-        )
+    [primary] = [member for member in delegator.clusters if member.primary]
+    for member in delegator.clusters:
+        if member.exposure is not None:
+            metrics.gauge(
+                "redis.delegator.config",
+                member.exposure,
+                tags={
+                    "use_case": use_case,
+                    "primary": primary.name,
+                    "secondary": member.name,
+                },
+            )
