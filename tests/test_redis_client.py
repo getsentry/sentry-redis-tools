@@ -1865,6 +1865,23 @@ def test_delegator_drops_a_whole_unit_when_the_queue_is_full(
     ]
 
 
+def test_delegator_reports_the_queue_depth_after_each_batch(
+    metrics: RecordingMetrics,
+    monkeypatch: pytest.MonkeyPatch,
+    held_workers: threading.Event,
+) -> None:
+    monkeypatch.setattr(redis_client_module, "_BATCH_SIZE", 1)
+    client = _delegator_metrics(metrics)
+    client.set("a", "1", ex=100)
+    client.set("b", "1", ex=100)
+    held_workers.set()
+    _drain()
+    assert _delegator_calls(metrics, "queue_depth") == [
+        (1, {"secondary": "secondary"}),
+        (0, {"secondary": "secondary"}),
+    ]
+
+
 def test_delegator_drops_a_batch_when_the_secondary_fails(
     metrics: RecordingMetrics,
 ) -> None:
@@ -1917,6 +1934,9 @@ def test_delegator_clients_share_one_worker_per_secondary() -> None:
 
 
 @pytest.mark.parametrize(
+    "error", [redis.TimeoutError, redis.ConnectionError], ids=["timeout", "connection"]
+)
+@pytest.mark.parametrize(
     "patched,call,count",
     [
         ("redis.StrictRedis.execute_command", lambda c: c.incr("n"), 1),
@@ -1933,11 +1953,12 @@ def test_delegator_counts_writes_the_primary_may_have_run(
     patched: str,
     call: Callable[[RedisClient], Any],
     count: int,
+    error: type[Exception],
 ) -> None:
     primary = {**SINGLE, "client_args": {"_retries": 0}}
     client = _delegator_metrics(metrics, primary=primary)
-    with mock.patch(patched, side_effect=redis.TimeoutError()):
-        with pytest.raises(redis.TimeoutError):
+    with mock.patch(patched, side_effect=error()):
+        with pytest.raises(error):
             call(client)
     _drain()
     assert _plain_db1().exists("n", "m") == 0
@@ -2027,6 +2048,16 @@ def test_delegator_drops_cross_slot_units_for_a_cluster_secondary(
     ]
 
 
+def test_delegator_mirrors_cross_slot_writes_to_a_single_secondary(
+    metrics: RecordingMetrics,
+) -> None:
+    client = _delegator_metrics(metrics)
+    client.mset({"a": "1", "b": "2"})
+    _drain()
+    assert _plain_db1().mget("a", "b") == [b"1", b"2"]
+    assert _delegator_calls(metrics, "dropped") == []
+
+
 class _StrKey(str, enum.Enum):
     A = "{x}1"
 
@@ -2066,6 +2097,15 @@ def test_key_slot_is_the_slot_of_redis(key: Any) -> None:
     # A plain client encodes the key as redis-py sends it.
     slot = redis.StrictRedis(port=CLUSTER_PORT).execute_command("CLUSTER KEYSLOT", key)
     assert redis_client_module._key_slot(key) == slot
+
+
+def test_selected_slots_are_spread_over_the_slot_range() -> None:
+    # Cluster nodes own ranges of slots, so a low exposure must not select
+    # only the first ones.
+    selected = [s for s in range(16384) if redis_client_module._selected(s, 0.01)]
+    assert len(selected) == 164
+    thirds = [sum(s * 3 // 16384 == third for s in selected) for third in range(3)]
+    assert min(thirds) > 40
 
 
 def test_delegator_metrics(
