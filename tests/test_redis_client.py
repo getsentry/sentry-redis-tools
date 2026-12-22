@@ -1891,7 +1891,15 @@ def test_delegator_drops_a_batch_when_the_secondary_fails(
     _drain()
     assert _plain("single").get("k") == b"v"
     assert _delegator_calls(metrics, "dropped") == [
-        (1, {"use_case": "uc", "secondary": "secondary", "reason": "error"})
+        (
+            1,
+            {
+                "use_case": "uc",
+                "secondary": "secondary",
+                "reason": "error",
+                "error": "ConnectionError",
+            },
+        )
     ]
     assert _delegator_calls(metrics, "queue_depth") == [(0, {"secondary": "secondary"})]
     assert _delegator_calls(metrics, "lag") == []
@@ -1908,7 +1916,9 @@ def test_delegator_counts_commands_that_fail_on_the_secondary(
     _drain()
     tags = {"use_case": "uc", "secondary": "secondary"}
     assert _delegator_calls(metrics, "written") == [(1, tags)]
-    assert _delegator_calls(metrics, "dropped") == [(1, {**tags, "reason": "error"})]
+    assert _delegator_calls(metrics, "dropped") == [
+        (1, {**tags, "reason": "error", "error": "ResponseError"})
+    ]
 
 
 def test_delegator_records_its_config_outside_the_cache_lock() -> None:
