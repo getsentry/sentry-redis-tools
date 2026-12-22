@@ -1667,7 +1667,6 @@ def test_delegator_client_class(
         client = get_client("test")
         direct = get_client("direct")
     assert type(client) is client_class
-    # One backing client for the primary, whichever way it is reached.
     assert client._backing is direct._backing
 
 
@@ -1960,7 +1959,6 @@ def test_delegator_clients_share_one_worker_per_secondary() -> None:
     with override_config(_delegator(SINGLE, SINGLE_DB1)):
         a = get_client("a")
         b = get_client("b", decode_responses=False)
-    # One queue for the secondary, whichever client a write came through.
     assert a._secondaries[0].worker is b._secondaries[0].worker
 
 
@@ -2036,7 +2034,6 @@ def test_delegator_mirrors_writes_between_watch_and_multi(
     client = _delegator_metrics(metrics)
     with client.pipeline() as pipe:
         pipe.watch("k")
-        # Sent at once, on the connection redis-py keeps for the `WATCH`.
         assert pipe.set("w", "1") is True
         pipe.multi()
         pipe.set("k", "2")

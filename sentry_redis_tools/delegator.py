@@ -52,21 +52,24 @@ __all__ = [
 
 logger = logging.getLogger(__name__)
 
-# Mirrored besides the writes
 _MIRRORED_SCRIPTS = frozenset(["EVAL", "EVALSHA"])
-# Errors after which the primary may or may not have run the command: its writes
-# are counted as dropped, since the secondary may now differ.
-_UNCONFIRMED = (RedisConnectionError, RedisTimeoutError)
 # Units each secondary's queue holds
 _QUEUE_SIZE = 10_000
 # Commands the worker sends in one pipeline, unless one unit is larger
 _BATCH_SIZE = 100
 
 
-def _unconfirmed(reply: object) -> bool:
+def _unconfirmed(error: object) -> bool:
+    """
+    Whether the primary may or may not have run the command that got `error`. Its
+    writes are counted as dropped, since the secondary may now differ.
+    """
     # redis-py-cluster gives up on a command that keeps timing out with a plain
     # ClusterError. Not its subclass ClusterDownError: there the command did not run.
-    return isinstance(reply, _UNCONFIRMED) or type(reply) is ClusterError
+    return (
+        isinstance(error, (RedisConnectionError, RedisTimeoutError))
+        or type(error) is ClusterError
+    )
 
 
 class _Unit(NamedTuple):
@@ -80,8 +83,8 @@ class _Unit(NamedTuple):
 
 
 # Encodes keys as redis-py sends them, so that their slot is the one Redis computes.
-# ponytail: assumes the default utf-8; a member with another `encoding` in its
-# `client_args` would need its own client's encoder.
+# Assumes the default utf-8; a member with another `encoding` in its `client_args`
+# would need its own client's encoder.
 _KEY_ENCODER = Encoder("utf-8", "strict", False)
 
 
@@ -319,7 +322,6 @@ class DelegatorClient(RedisClient):
             if not writes:
                 return
             for worker, exposure in self._secondaries:
-                # Keyless writes count as slot 0.
                 selected = [
                     (args, slots)
                     for args, slots in writes
@@ -362,10 +364,10 @@ class DelegatorClientPipeline(RedisClientPipeline):
         commands that succeeded are copied to the secondaries, even when another
         one failed.
         """
-        queue = self._use_case_queue  # `reset` replaces the list, so this keeps it
+        queued = self._use_case_queue  # `reset` replaces the list, so this keeps it
         replies = super().execute(False)
         if raise_on_error:
-            for number, (command, reply) in enumerate(zip(queue, replies), 1):
+            for number, (command, reply) in enumerate(zip(queued, replies), 1):
                 if isinstance(reply, Exception):
                     self.annotate_exception(reply, number, command.sent_args)
                     raise reply

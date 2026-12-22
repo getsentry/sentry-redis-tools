@@ -5,6 +5,7 @@ Use-case based Redis client.
 
 - `StrictRedisClient` for single node
 - `RedisClusterClient` for a cluster
+- a `DelegatorClient` of the primary's kind for a delegator, see `delegator.py`
 
 Each command through this client basically does the same thing:
 1. Look up the command in the command table
@@ -832,7 +833,6 @@ _cache_lock = threading.Lock()
 _cache_state: Optional[object] = None
 _clients: dict[tuple[str, bool], RedisClient] = {}
 _backings: dict[tuple[str, bool], _Backing] = {}
-# One worker for each secondary cluster
 _workers: dict[str, _Worker] = {}
 
 
