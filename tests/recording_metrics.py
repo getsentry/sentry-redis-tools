@@ -2,7 +2,7 @@
 A metrics backend for tests, which records the calls it gets.
 """
 
-from typing import Literal, NamedTuple, Optional, Union
+from typing import Literal, NamedTuple, Optional, Union, override
 
 from sentry_redis_tools.metrics import Metrics, Tags
 
@@ -36,17 +36,16 @@ class RecordingMetrics(Metrics):
     def __init__(self) -> None:
         self.calls: list[MetricCall] = []
 
+    @override
     def increment(
-        self, name: str, value: Union[int, float] = 1, tags: Optional[Tags] = None
+        self, name: str, value: float = 1, tags: Optional[Tags] = None
     ) -> None:
         self.calls.append(MetricCall("increment", name, value, dict(tags or {})))
 
-    def gauge(
-        self, name: str, value: Union[int, float], tags: Optional[Tags] = None
-    ) -> None:
+    @override
+    def gauge(self, name: str, value: float, tags: Optional[Tags] = None) -> None:
         self.calls.append(MetricCall("gauge", name, value, dict(tags or {})))
 
-    def timing(
-        self, name: str, value: Union[int, float], tags: Optional[Tags] = None
-    ) -> None:
+    @override
+    def timing(self, name: str, value: float, tags: Optional[Tags] = None) -> None:
         self.calls.append(MetricCall("timing", name, value, dict(tags or {})))

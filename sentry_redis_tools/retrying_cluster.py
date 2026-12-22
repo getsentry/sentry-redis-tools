@@ -1,5 +1,4 @@
-from typing import Any
-from sentry_redis_tools.clients import RedisCluster
+from typing import Any, override
 
 from redis.exceptions import (
     BusyLoadingError,
@@ -7,15 +6,18 @@ from redis.exceptions import (
     TimeoutError,
 )
 
+from sentry_redis_tools.clients import RedisCluster
+
 try:
-    from redis.exceptions import ClusterError
+    # redis-py 4.x only; the type check runs on redis-py 3.x
+    from redis.exceptions import ClusterError  # ty: ignore[missing-module-member]
 except ImportError:
     from rediscluster.exceptions import ClusterError
 
 __all__ = ["ClusterError", "RetryingRedisCluster"]
 
 
-class RetryingRedisCluster(RedisCluster):  # type: ignore
+class RetryingRedisCluster(RedisCluster):
     """
     Execute a command with cluster reinitialization retry logic.
 
@@ -24,7 +26,8 @@ class RetryingRedisCluster(RedisCluster):  # type: ignore
     again with the most up to date view of the world.
     """
 
-    def execute_command(self, *args: Any, **kwargs: Any) -> Any:
+    @override
+    def execute_command(self, *args: object, **kwargs: object) -> Any:
         try:
             return super(self.__class__, self).execute_command(*args, **kwargs)
         except (

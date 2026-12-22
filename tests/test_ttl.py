@@ -217,7 +217,8 @@ def metrics() -> RecordingMetrics:
 
 @pytest.fixture(params=["single", "cluster", "prefixed"])
 def kind(request: pytest.FixtureRequest) -> str:
-    kind: str = request.param
+    kind = request.param
+    assert isinstance(kind, str)
     return kind
 
 
@@ -242,7 +243,8 @@ def _server_ttl(kind: str, key: str) -> int:
     The TTL of a key as the server sees it: -1 is no TTL, -2 is no key
     """
     name = f"{PREFIX}{key}" if kind == "prefixed" else key
-    ttl: int = _plain("single" if kind == "single" else "cluster").ttl(name)
+    ttl = _plain("single" if kind == "single" else "cluster").ttl(name)
+    assert isinstance(ttl, int)
     return ttl
 
 

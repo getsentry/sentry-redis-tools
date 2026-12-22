@@ -1,9 +1,9 @@
-from typing import Union, Type
+from typing import Type, Union
 
 import pytest
 import redis
 
-from sentry_redis_tools.clients import StrictRedis, BlasterClient, RedisCluster
+from sentry_redis_tools.clients import BlasterClient, RedisCluster, StrictRedis
 
 
 def initialize_redis_cluster(cls: Type[RedisCluster] = RedisCluster) -> RedisCluster:

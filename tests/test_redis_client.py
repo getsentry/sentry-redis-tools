@@ -3,7 +3,16 @@ import gc
 import os
 import socket
 from dataclasses import dataclass
-from typing import Any, Callable, Iterator, Optional, Sequence, Union
+from typing import (
+    Any,
+    Callable,
+    Iterator,
+    NoReturn,
+    Optional,
+    Sequence,
+    Union,
+    override,
+)
 from unittest import mock
 
 import pytest
@@ -28,20 +37,25 @@ from sentry_redis_tools import (
 )
 from sentry_redis_tools import config as config_module
 from sentry_redis_tools import redis_client as redis_client_module
+from sentry_redis_tools.clients import RedisCluster, StrictRedis
 from sentry_redis_tools.config import TtlPolicy
-from sentry_redis_tools.prefixed_client import PrefixedRedisClusterClient
 from sentry_redis_tools.metrics import Metrics
+from sentry_redis_tools.prefixed_client import PrefixedRedisClusterClient
 from sentry_redis_tools.redis_client import QueuedCommand
 from tests.conftest import initialize_redis_cluster
 from tests.recording_metrics import MetricCall, RecordingMetrics
 
 try:
-    from redis.commands.core import Script
+    # redis-py 4.x only; the type check runs on redis-py 3.x
+    from redis.commands.core import Script  # ty: ignore[import-not-found]
 except ImportError:
     from redis.client import Script
 
 try:
-    from redis.exceptions import RedisClusterException
+    # redis-py 4.x only; the type check runs on redis-py 3.x
+    from redis.exceptions import (
+        RedisClusterException,  # ty: ignore[missing-module-member]
+    )
 except ImportError:
     from rediscluster.exceptions import RedisClusterException
 
@@ -75,7 +89,8 @@ def restore_config(monkeypatch: pytest.MonkeyPatch) -> None:
 def _closed_port() -> int:
     with socket.socket() as s:
         s.bind(("127.0.0.1", 0))
-        port: int = s.getsockname()[1]
+        port = s.getsockname()[1]
+    assert isinstance(port, int)
     return port
 
 
@@ -90,7 +105,7 @@ class _BuildCounter:
     def __init__(self) -> None:
         self.calls = 0
 
-    def __call__(self, *args: Any, **kwargs: Any) -> Any:
+    def __call__(self, *args: object, **kwargs: object) -> NoReturn:
         self.calls += 1
         raise AssertionError("the backing client was built")
 
@@ -284,7 +299,7 @@ def test_cluster_connects_on_the_first_command() -> None:
         client = get_client("a")
         repr(client)
         assert client._backing.client is None
-        with pytest.raises(Exception):
+        with pytest.raises((RedisClusterException, RedisConnectionError)):
             client.get("k")
 
 
@@ -371,7 +386,7 @@ class _OneCommandPipeline:
         self._options = options
 
     def __getattr__(self, name: str) -> Callable[..., Any]:
-        def call(*args: Any, **kwargs: Any) -> Any:
+        def call(*args: object, **kwargs: object) -> object:
             pipe = self._client.pipeline(**self._options)
             assert getattr(pipe, name)(*args, **kwargs) is pipe
             assert len(pipe) == 1
@@ -548,14 +563,16 @@ def test_rename_missing_key(case: Case) -> None:
 
 # Each call has keys in different slots. The other multi-key methods are the
 # cluster library's own, so their cross-slot behavior is the library's.
-CROSS_SLOT_CALLS: dict[str, Any] = {
+CROSS_SLOT_CALLS: dict[str, Callable[[RedisClient], object]] = {
     "execute_command": lambda c: c.execute_command("MGET", "a", "b"),
     "pfcount": lambda c: c.pfcount("a", "b"),
 }
 
 
 @pytest.mark.parametrize("call", CROSS_SLOT_CALLS.values(), ids=CROSS_SLOT_CALLS.keys())
-def test_cross_slot_keys_raise_on_cluster(call: Any) -> None:
+def test_cross_slot_keys_raise_on_cluster(
+    call: Callable[[RedisClient], object],
+) -> None:
     initialize_redis_cluster()
     with override_config({"clusters": {"default": CLUSTER}}):
         client = get_client("test")
@@ -607,7 +624,7 @@ def test_scan_iter(case: Case) -> None:
 # Pipelines.
 
 
-def _plain(kind: str) -> Any:
+def _plain(kind: str) -> StrictRedis | RedisCluster:
     # A client of the same server that does not flush and has no checks.
     if kind == "single":
         return redis.StrictRedis(port=SINGLE_PORT)
@@ -617,6 +634,7 @@ def _plain(kind: str) -> Any:
 @pytest.fixture(params=["single", "cluster"])
 def kind_case(request: pytest.FixtureRequest) -> Iterator[tuple[str, RedisClient]]:
     kind = request.param
+    assert isinstance(kind, str)
     _flush(kind)
     cluster = SINGLE if kind == "single" else CLUSTER
     with override_config({"clusters": {"default": cluster}}):
@@ -798,7 +816,7 @@ def test_transaction_helper_retries(single: RedisClient) -> None:
     single.set("k", "0")
     calls: list[int] = []
 
-    def incr(pipe: Any) -> int:
+    def incr(pipe: RedisClientPipeline) -> int:
         value = int(pipe.get("k"))
         if not calls:
             _plain("single").set("k", "10")
@@ -843,6 +861,7 @@ def test_pipeline_can_retry_when_it_gets_no_connection(single: RedisClient) -> N
 
 def test_pipeline_hook_sees_the_queue() -> None:
     class Recording(PrefixedRedisClusterClient):
+        @override
         def _send_pipeline(
             self,
             commands: Sequence[QueuedCommand],
@@ -932,8 +951,10 @@ def test_registered_script_in_a_pipeline(kind_case: tuple[str, RedisClient]) -> 
 
 def test_registered_script_needs_a_use_case_client(single: RedisClient) -> None:
     script = single.register_script(COUNTER_SCRIPT)
+    plain = _plain("single")
     with pytest.raises(TypeError):
-        script(keys=["k"], args=[1], client=_plain("single"))
+        # a client of the wrong type must raise at runtime
+        script(keys=["k"], args=[1], client=plain)  # ty: ignore[invalid-argument-type]
 
 
 def test_redis_py_script_on_single(single: RedisClient) -> None:
@@ -989,7 +1010,10 @@ PREFIX = "test-gw1:"
 # redis-py 4.x sends `KEYS` to one node unless told otherwise. redis-py-cluster
 # 2.x sends it to every primary.
 ALL_PRIMARIES: dict[str, Any] = (
-    {"target_nodes": redis.RedisCluster.PRIMARIES} if redis.VERSION >= (4,) else {}
+    # redis-py 4.x only; the type check runs on redis-py 3.x
+    {"target_nodes": redis.RedisCluster.PRIMARIES}  # ty: ignore[missing-attribute]
+    if redis.VERSION >= (4,)
+    else {}
 )
 
 
@@ -1027,10 +1051,12 @@ def test_key_prefix_on_the_server(prefixed: Case) -> None:
     assert prefixed.client.key_prefix == PREFIX
 
 
-def _plain_cluster() -> Any:
+def _plain_cluster() -> RedisCluster:
     # A cluster client that does not flush.
     if redis.VERSION >= (4,):
-        return redis.RedisCluster.from_url(f"redis://127.0.0.1:{CLUSTER_PORT}")
+        # redis-py 4.x only; the type check runs on redis-py 3.x
+        cluster = redis.RedisCluster  # ty: ignore[missing-attribute]
+        return cluster.from_url(f"redis://127.0.0.1:{CLUSTER_PORT}")
     from rediscluster import RedisCluster
 
     return RedisCluster(startup_nodes=[{"host": "127.0.0.1", "port": CLUSTER_PORT}])
@@ -1179,7 +1205,9 @@ def metrics() -> RecordingMetrics:
 def recorded(
     request: pytest.FixtureRequest, metrics: RecordingMetrics
 ) -> tuple[str, RedisClient]:
-    return request.param, _recorded(request.param, metrics)
+    kind = request.param
+    assert isinstance(kind, str)
+    return kind, _recorded(kind, metrics)
 
 
 @pytest.fixture
@@ -1300,7 +1328,7 @@ def test_metrics_of_a_command_error(
     kind, c = recorded
     error = redis.exceptions.ConnectionError("down")
 
-    def fail(*args: Any, **kwargs: Any) -> Any:
+    def fail(*args: object, **kwargs: object) -> NoReturn:
         raise error
 
     monkeypatch.setattr(c._backing.get(), "execute_command", fail)
@@ -1333,7 +1361,7 @@ def test_metrics_of_a_pipeline_error(
     c = _recorded(kind, metrics)
     error = redis.exceptions.ConnectionError("down")
 
-    def fail(*args: Any, **kwargs: Any) -> Any:
+    def fail(*args: object, **kwargs: object) -> NoReturn:
         raise error
 
     pipe = c.pipeline(transaction=transaction)

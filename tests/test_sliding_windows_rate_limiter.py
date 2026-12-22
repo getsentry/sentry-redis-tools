@@ -1,4 +1,5 @@
 from typing import Union
+
 import pytest
 
 from sentry_redis_tools.clients import RedisCluster, StrictRedis
