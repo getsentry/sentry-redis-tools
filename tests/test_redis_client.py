@@ -1,5 +1,6 @@
 import enum
 import gc
+import logging
 import os
 import socket
 import threading
@@ -32,7 +33,7 @@ from sentry_redis_tools import delegator as delegator_module
 from sentry_redis_tools import redis_client as redis_client_module
 from sentry_redis_tools.config import TtlPolicy
 from sentry_redis_tools.prefixed_client import PrefixedRedisClusterClient
-from sentry_redis_tools.metrics import Metrics
+from sentry_redis_tools.metrics import Metrics, Tags
 from sentry_redis_tools.delegator import (
     ClusterDelegatorClient,
     StrictDelegatorClient,
@@ -1806,6 +1807,24 @@ def test_delegator_mirrors_nothing_when_the_primary_fails(
     assert _plain_db1().exists("s") == 0
     assert _delegator_calls(metrics, "enqueued") == []
     assert _delegator_calls(metrics, "dropped") == []
+
+
+def test_delegator_mirroring_failure_does_not_fail_the_command(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    class BrokenMetrics(RecordingMetrics):
+        def increment(
+            self, name: str, value: Union[int, float] = 1, tags: Optional[Tags] = None
+        ) -> None:
+            if name.startswith("redis.delegator."):
+                raise RuntimeError("metrics are down")
+            super().increment(name, value, tags)
+
+    client = _delegator_metrics(BrokenMetrics())
+    with caplog.at_level(logging.ERROR, logger="sentry_redis_tools"):
+        assert client.set("k", "v") is True
+    assert client.get("k") == "v"
+    assert "redis delegator: mirroring for 'uc'" in caplog.text
 
 
 def test_delegator_does_not_mirror_reads(metrics: RecordingMetrics) -> None:
