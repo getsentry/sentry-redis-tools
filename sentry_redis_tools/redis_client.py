@@ -1060,31 +1060,18 @@ class DelegatorClient(RedisClient):
         transaction: bool,
         send: Callable[[], list[Any]],
     ) -> list[Any]:
+        sent = [(command.entry, command.sent_args) for command in commands]
         try:
             replies = super()._send_pipeline(commands, transaction, send)
         except Exception as e:
             if _unconfirmed(e):
-                self._mirror(
-                    [(command.entry, command.sent_args) for command in commands],
-                    dropped="unconfirmed",
-                )
+                self._mirror(sent, dropped="unconfirmed")
             raise
-        self._mirror(
-            [
-                (command.entry, command.sent_args)
-                for command, reply in zip(commands, replies)
-                if not isinstance(reply, Exception)
-            ]
-        )
+        ran = [c for c, reply in zip(sent, replies) if not isinstance(reply, Exception)]
         # A cluster pipeline gives these errors as replies instead of raising them
-        self._mirror(
-            [
-                (command.entry, command.sent_args)
-                for command, reply in zip(commands, replies)
-                if _unconfirmed(reply)
-            ],
-            dropped="unconfirmed",
-        )
+        unconfirmed = [c for c, reply in zip(sent, replies) if _unconfirmed(reply)]
+        self._mirror(ran)
+        self._mirror(unconfirmed, dropped="unconfirmed")
         return replies
 
     def _mirror(
