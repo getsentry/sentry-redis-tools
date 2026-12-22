@@ -30,6 +30,7 @@ import queue
 import threading
 import time
 from collections import Counter
+from itertools import islice
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -954,16 +955,26 @@ class _Worker:
                 for args in unit.commands:
                     pipe.execute_command(*args)
             replies = iter(pipe.execute(raise_on_error=False))
-        except Exception:
+        except Exception as e:
             for unit in units:
-                self.count(unit.use_case, "dropped", len(unit.commands), "error")
+                self.count(
+                    unit.use_case,
+                    "dropped",
+                    len(unit.commands),
+                    "error",
+                    type(e).__name__,
+                )
         else:
             for unit in units:
-                failed = sum(
-                    isinstance(next(replies), Exception) for _ in unit.commands
+                errors = Counter(
+                    type(reply).__name__
+                    for reply in islice(replies, len(unit.commands))
+                    if isinstance(reply, Exception)
                 )
+                failed = sum(errors.values())
                 self.count(unit.use_case, "written", len(unit.commands) - failed)
-                self.count(unit.use_case, "dropped", failed, "error")
+                for error, number in errors.items():
+                    self.count(unit.use_case, "dropped", number, "error", error)
             if self._metrics is not None:
                 self._metrics.timing(
                     "redis.delegator.secondary.lag",
@@ -979,7 +990,12 @@ class _Worker:
             )
 
     def count(
-        self, use_case: str, name: str, value: int, reason: Optional[str] = None
+        self,
+        use_case: str,
+        name: str,
+        value: int,
+        reason: Optional[str] = None,
+        error: Optional[str] = None,
     ) -> None:
         """
         Count writes for this secondary, including those that were never queued
@@ -989,6 +1005,8 @@ class _Worker:
         tags = {"use_case": use_case, "secondary": self.name}
         if reason is not None:
             tags["reason"] = reason
+        if error is not None:
+            tags["error"] = error
         self._metrics.increment(f"redis.delegator.secondary.{name}", value, tags=tags)
 
 
