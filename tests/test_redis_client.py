@@ -37,6 +37,7 @@ from sentry_redis_tools.redis_client import (
     QueuedCommand,
     StrictDelegatorClient,
 )
+from sentry_redis_tools.retrying_cluster import ClusterError
 from tests.conftest import initialize_redis_cluster
 from tests.recording_metrics import MetricCall, RecordingMetrics
 
@@ -1903,6 +1904,38 @@ def test_delegator_counts_writes_the_primary_may_have_run(
             call(client)
     _drain()
     assert _plain_db1().exists("n", "m") == 0
+    assert _delegator_calls(metrics, "dropped") == [
+        (count, {"use_case": "uc", "secondary": "secondary", "reason": "unconfirmed"})
+    ]
+
+
+@pytest.mark.parametrize(
+    "call,count",
+    [
+        (lambda c: c.incr("{a}n"), 1),
+        (lambda c: c.pipeline().incr("{a}n").incr("{a}m").execute(), 2),
+    ],
+    ids=["command", "pipeline"],
+)
+def test_delegator_counts_writes_a_stalled_cluster_node_may_have_run(
+    metrics: RecordingMetrics, call: Callable[[RedisClient], Any], count: int
+) -> None:
+    # A real stall, not a mock: redis-py-cluster ends its own retries with a
+    # `ClusterError`, and a cluster pipeline gives the timeout as a reply.
+    primary = {**CLUSTER, "client_args": {"socket_timeout": 0.05}}
+    client = _delegator_metrics(metrics, primary=primary)
+    node = redis.StrictRedis(port=CLUSTER_PORT)
+    slot = node.execute_command("CLUSTER KEYSLOT", "{a}n")
+    slots = node.execute_command("CLUSTER SLOTS")
+    [port] = [int(e[2][1]) for e in slots if e[0] <= slot <= e[1]]
+    owner = redis.StrictRedis(port=port)
+    # Writes only: a node paused for every command does not run `CLIENT UNPAUSE`.
+    owner.execute_command("CLIENT PAUSE", 60000, "WRITE")
+    try:
+        with pytest.raises((redis.TimeoutError, ClusterError)):
+            call(client)
+    finally:
+        owner.execute_command("CLIENT UNPAUSE")
     assert _delegator_calls(metrics, "dropped") == [
         (count, {"use_case": "uc", "secondary": "secondary", "reason": "unconfirmed"})
     ]
