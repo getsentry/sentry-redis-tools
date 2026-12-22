@@ -6,4 +6,4 @@ sphinx-autodoc-typehints[type-comment]>=1.19.3
 sphinx-rtd-theme
 rb>=1.9.0
 # redis-py 3.x imports distutils, which Python 3.12 removed; setuptools provides it.
-setuptools
+setuptools>=84.1.0
