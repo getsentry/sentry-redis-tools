@@ -309,38 +309,44 @@ class DelegatorClient(RedisClient):
         Queue the writes of one unit for each secondary whose exposure selects them,
         or with `dropped`, count them as dropped for that reason
         """
-        writes = [
-            (args, _key_slots(entry, args))
-            for entry, args in commands
-            if entry.write or entry.name in _MIRRORED_SCRIPTS
-        ]
-        if not writes:
-            return
-        for worker, exposure in self._secondaries:
-            # Keyless writes count as slot 0.
-            selected = [
-                (args, slots)
-                for args, slots in writes
-                if _selected(slots[0] if slots else 0, exposure)
+        # Nothing here may fail a command that the primary has already answered
+        try:
+            writes = [
+                (args, _key_slots(entry, args))
+                for entry, args in commands
+                if entry.write or entry.name in _MIRRORED_SCRIPTS
             ]
-            worker.count(self.use_case, "skipped", len(writes) - len(selected))
-            if not selected:
-                continue
-            if worker.is_cluster and any(len(set(slots)) != 1 for _, slots in selected):
-                # A cluster rejects these, and on some redis-py versions fails
-                # the whole batch.
-                worker.count(self.use_case, "dropped", len(selected), "crossslot")
-                continue
-            if dropped is not None:
-                worker.count(self.use_case, "dropped", len(selected), dropped)
-                continue
-            unit = _Unit(
-                self.use_case, [args for args, _ in selected], time.monotonic()
-            )
-            if worker.put(unit):
-                worker.count(self.use_case, "enqueued", len(selected))
-            else:
-                worker.count(self.use_case, "dropped", len(selected), "queue_full")
+            if not writes:
+                return
+            for worker, exposure in self._secondaries:
+                # Keyless writes count as slot 0.
+                selected = [
+                    (args, slots)
+                    for args, slots in writes
+                    if _selected(slots[0] if slots else 0, exposure)
+                ]
+                worker.count(self.use_case, "skipped", len(writes) - len(selected))
+                if not selected:
+                    continue
+                if worker.is_cluster and any(
+                    len(set(slots)) != 1 for _, slots in selected
+                ):
+                    # A cluster rejects these, and on some redis-py versions fails
+                    # the whole batch.
+                    worker.count(self.use_case, "dropped", len(selected), "crossslot")
+                    continue
+                if dropped is not None:
+                    worker.count(self.use_case, "dropped", len(selected), dropped)
+                    continue
+                unit = _Unit(
+                    self.use_case, [args for args, _ in selected], time.monotonic()
+                )
+                if worker.put(unit):
+                    worker.count(self.use_case, "enqueued", len(selected))
+                else:
+                    worker.count(self.use_case, "dropped", len(selected), "queue_full")
+        except Exception:
+            logger.exception("redis delegator: mirroring for %r", self.use_case)
 
 
 class DelegatorClientPipeline(RedisClientPipeline):
