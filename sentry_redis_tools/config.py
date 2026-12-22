@@ -90,7 +90,8 @@ class DelegatorConfig:
     A cluster of kind `delegator`: commands go to the primary, writes are mirrored to the secondaries.
     """
 
-    clusters: tuple[DelegatorMember, ...]
+    primary: str
+    secondaries: Mapping[str, float]  # name to exposure
 
 
 @dataclass(frozen=True)
@@ -351,7 +352,10 @@ def _parse_delegator(
         problems.append(f"{path}.clusters: expected exactly 1 primary, got {primaries}")
     if len(problems) > before:
         return None
-    return DelegatorConfig(clusters=tuple(members))
+    return DelegatorConfig(
+        primary=next(m.name for m in members if m.primary),
+        secondaries={m.name: m.exposure for m in members if m.exposure is not None},
+    )
 
 
 def _parse_delegator_member(
