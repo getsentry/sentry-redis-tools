@@ -20,6 +20,7 @@ from sentry_redis_tools import (
 )
 from sentry_redis_tools.config import (
     DelegatorConfig,
+    DelegatorMember,
     HostConfig,
     RedisClusterConfig,
     SingleClusterConfig,
@@ -435,7 +436,11 @@ def test_set_config_builds_delegator() -> None:
     )
 
     assert _state().config.clusters["d"] == DelegatorConfig(
-        primary="old", secondaries={"new": 0.0, "other": 1.0}
+        clusters=(
+            DelegatorMember(name="old", primary=True),
+            DelegatorMember(name="new", primary=False, exposure=0.0),
+            DelegatorMember(name="other", primary=False, exposure=1.0),
+        )
     )
 
 

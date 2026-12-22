@@ -74,13 +74,23 @@ ClusterConfig = Union[SingleClusterConfig, RedisClusterConfig]
 
 
 @dataclass(frozen=True)
+class DelegatorMember:
+    """
+    One of the clusters of a `delegator`.
+    """
+
+    name: str
+    primary: bool
+    exposure: Optional[float] = None
+
+
+@dataclass(frozen=True)
 class DelegatorConfig:
     """
     A cluster of kind `delegator`: commands go to the primary, writes are mirrored to the secondaries.
     """
 
-    primary: str
-    secondaries: Mapping[str, float]  # name to exposure
+    clusters: tuple[DelegatorMember, ...]
 
 
 @dataclass(frozen=True)
@@ -378,6 +388,5 @@ def _parse_delegator(
     if len(problems) > before:
         return None
     return DelegatorConfig(
-        primary=next(m["name"] for m in members if m["primary"]),
-        secondaries={m["name"]: m["exposure"] for m in members if not m["primary"]},
+        clusters=tuple(DelegatorMember(**member) for member in members)
     )
