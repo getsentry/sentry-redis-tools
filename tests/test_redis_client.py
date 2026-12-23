@@ -2,6 +2,7 @@ import enum
 import gc
 import logging
 import os
+import random
 import socket
 import threading
 from dataclasses import dataclass
@@ -1708,9 +1709,11 @@ def _workload(client: RedisClient, transactions: bool) -> None:
     client.eval("return redis.call('set', KEYS[1], ARGV[1])", 1, "{c}e", "v")
 
 
-def _snapshot(plain: Any) -> dict[str, tuple[Any, bool]]:
+def _snapshot(
+    plain: Any, keys: Sequence[str] = _WORKLOAD_KEYS
+) -> dict[str, tuple[Any, bool]]:
     """
-    Each workload key with its value and whether it has a TTL
+    Each of `keys` with its value and whether it has a TTL
     """
     reads: dict[bytes, Callable[[str], Any]] = {
         b"none": lambda k: None,
@@ -1721,7 +1724,7 @@ def _snapshot(plain: Any) -> dict[str, tuple[Any, bool]]:
         b"zset": lambda k: plain.zrange(k, 0, -1, withscores=True),
     }
     snapshot = {}
-    for key in _WORKLOAD_KEYS:
+    for key in keys:
         kind = plain.type(key)
         kind = kind if isinstance(kind, bytes) else kind.encode()
         snapshot[key] = (reads[kind](key), plain.ttl(key) > 0)
@@ -2136,6 +2139,79 @@ def test_selected_slots_are_spread_over_the_slot_range() -> None:
     assert len(selected) == 164
     thirds = [sum(s * 3 // 16384 == third for s in selected) for third in range(3)]
     assert min(thirds) > 40
+
+
+_RANDOM_KEYS = ["{a}1", "{a}2", "{b}1", "{b}2", "c"]
+
+
+def _random_write(rng: random.Random) -> tuple[Any, ...]:
+    key = rng.choice(_RANDOM_KEYS)
+    other = rng.choice([k for k in _RANDOM_KEYS if k[:3] == key[:3]])
+    value = rng.choice(["1", "2", "x"])
+    script = "return redis.call('set', KEYS[1], ARGV[1], 'EX', 100)"
+    writes: list[tuple[Any, ...]] = [
+        ("SET", key, value),
+        ("SET", key, value, "EX", 100),
+        ("SET", key, value, "NX"),
+        ("INCR", key),
+        ("APPEND", key, value),
+        ("DEL", key, other),
+        ("EXPIRE", key, 100),
+        ("RENAME", key, other),
+        ("HINCRBY", key, "f", 2),
+        ("HDEL", key, "f"),
+        ("RPUSH", key, value, "z"),
+        ("LPOP", key),
+        ("RPOPLPUSH", key, other),
+        ("SADD", key, value),
+        ("SUNIONSTORE", other, key),
+        ("ZINCRBY", key, 1.5, "m"),
+        ("ZPOPMIN", key),
+        ("EVAL", script, 1, key, value),
+    ]
+    return rng.choice(writes)
+
+
+@pytest.mark.parametrize("seed", range(100))
+def test_delegator_random_writes(metrics: RecordingMetrics, seed: int) -> None:
+    # Many writes fail on the primary (a key of another type), so this also checks
+    # that a failed command is neither mirrored nor counted.
+    rng = random.Random(seed)
+    primary, secondary = [
+        (SINGLE, SINGLE_DB1),
+        (CLUSTER, SINGLE_DB1),
+        (SINGLE, CLUSTER),
+    ][seed % 3]
+    exposure = rng.choice([1.0, rng.random()])
+    client = _delegator_metrics(metrics, primary, secondary, exposure)
+    succeeded = 0
+    for _ in range(15):
+        pipe = client.pipeline(transaction=False)
+        for _ in range(rng.choice([1, 1, 5])):
+            pipe.execute_command(*_random_write(rng))
+        replies = pipe.execute(raise_on_error=False)
+        succeeded += sum(not isinstance(reply, Exception) for reply in replies)
+    _drain()
+    counts = {
+        name: sum(value for value, _ in _delegator_calls(metrics, name))
+        for name in ("skipped", "enqueued", "written", "dropped")
+    }
+    assert counts["dropped"] == 0
+    assert counts["skipped"] + counts["enqueued"] == succeeded
+    if exposure == 1.0:
+        assert counts["written"] == counts["enqueued"]
+        expected = _snapshot(_plain_of(primary), _RANDOM_KEYS)
+        assert _snapshot(_plain_of(secondary), _RANDOM_KEYS) == expected
+
+
+def test_selected_slots_stay_selected() -> None:
+    # A ramp must not stop mirroring a key that it already mirrors.
+    before: set[int] = set()
+    for exposure in (0.0, 0.01, 0.1, 0.5, 0.9, 1.0):
+        selected = {s for s in range(16384) if delegator_module._selected(s, exposure)}
+        assert before <= selected
+        before = selected
+    assert len(before) == 16384
 
 
 def test_delegator_metrics(
