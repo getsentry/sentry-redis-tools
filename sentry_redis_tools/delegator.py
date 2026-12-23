@@ -1,0 +1,414 @@
+"""
+The client for a cluster of kind `delegator`.
+
+Every command goes to the primary. The writes that succeed there are mirrored to
+each secondary whose exposure selects them, by one background worker for each
+secondary.
+"""
+
+from __future__ import annotations
+
+import binascii
+import logging
+import queue
+import threading
+import time
+from collections import Counter
+from itertools import islice
+from typing import Any, Callable, Mapping, NamedTuple, Optional, Sequence
+
+from redis.connection import Encoder
+from redis.exceptions import ConnectionError as RedisConnectionError
+from redis.exceptions import TimeoutError as RedisTimeoutError
+
+from sentry_redis_tools.commands import (
+    CommandInfo,
+    key_positions,
+    lookup_command,
+    normalize_args,
+)
+from sentry_redis_tools.errors import UnsupportedCommandError
+from sentry_redis_tools.metrics import Metrics
+from sentry_redis_tools.redis_client import (
+    QueuedCommand,
+    RedisClient,
+    RedisClientPipeline,
+    RedisClusterClient,
+    RedisClusterClientPipeline,
+    StrictRedisClient,
+    StrictRedisClientPipeline,
+    _Backing,
+)
+from sentry_redis_tools.retrying_cluster import ClusterError
+
+__all__ = [
+    "ClusterDelegatorClient",
+    "ClusterDelegatorClientPipeline",
+    "DelegatorClient",
+    "DelegatorClientPipeline",
+    "StrictDelegatorClient",
+    "StrictDelegatorClientPipeline",
+]
+
+logger = logging.getLogger(__name__)
+
+_MIRRORED_SCRIPTS = frozenset(["EVAL", "EVALSHA"])
+# Units each secondary's queue holds
+_QUEUE_SIZE = 10_000
+# Commands the worker sends in one pipeline, unless one unit is larger
+_BATCH_SIZE = 100
+
+
+def _unconfirmed(error: object) -> bool:
+    """
+    Whether the primary may or may not have run the command that got `error`. Its
+    writes are counted as dropped, since the secondary may now differ.
+    """
+    # redis-py-cluster gives up on a command that keeps timing out with a plain
+    # ClusterError. Not its subclass ClusterDownError: there the command did not run.
+    return (
+        isinstance(error, (RedisConnectionError, RedisTimeoutError))
+        or type(error) is ClusterError
+    )
+
+
+class _Unit(NamedTuple):
+    """
+    The mirrored writes of one call, queued and dropped together
+    """
+
+    use_case: str
+    commands: list[tuple[Any, ...]]
+    enqueued_at: float
+
+
+# Encodes keys as redis-py sends them, so that their slot is the one Redis computes.
+# Assumes the default utf-8; a member with another `encoding` in its `client_args`
+# would need its own client's encoder.
+_KEY_ENCODER = Encoder("utf-8", "strict", False)
+
+
+def _key_slot(key: Any) -> int:
+    """
+    The Redis Cluster hash slot of `key`
+    """
+    data = bytes(_KEY_ENCODER.encode(key))
+    start = data.find(b"{")
+    if start != -1:
+        end = data.find(b"}", start + 1)
+        if end > start + 1:
+            data = data[start + 1 : end]
+    return binascii.crc_hqx(data, 0) % 16384
+
+
+def _key_slots(entry: CommandInfo, args: Sequence[Any]) -> list[int]:
+    words = normalize_args(args)
+    return [_key_slot(words[i]) for i in key_positions(entry, args)]
+
+
+def _selected(slot: int, exposure: float) -> bool:
+    # Fibonacci hashing (10127 ≈ 16384/φ, odd) spreads the mirrored slots over every
+    # node of the secondary, so a low exposure does not make one node hot.
+    return (slot * 10127) % 16384 < exposure * 16384
+
+
+class _Worker:
+    """
+    Sends the units queued for one secondary, in queue order
+    """
+
+    def __init__(
+        self, name: str, backing: _Backing, is_cluster: bool, metrics: Optional[Metrics]
+    ) -> None:
+        self.name = name
+        self.is_cluster = is_cluster
+        self.queue: queue.Queue[_Unit] = queue.Queue(_QUEUE_SIZE)
+        self._backing = backing
+        self._metrics = metrics
+        self._thread: Optional[threading.Thread] = None
+        self._lock = threading.Lock()
+
+    def put(self, unit: _Unit) -> bool:
+        """
+        Queue `unit`, or return False when the queue is full
+        """
+        if self._thread is None:
+            with self._lock:
+                if self._thread is None:
+                    self._thread = threading.Thread(
+                        target=self._run, name=f"delegator-{self.name}", daemon=True
+                    )
+                    self._thread.start()
+        try:
+            self.queue.put_nowait(unit)
+        except queue.Full:
+            return False
+        return True
+
+    def _run(self) -> None:
+        while True:
+            units = [self.queue.get()]
+            size = len(units[0].commands)
+            while size < _BATCH_SIZE:
+                try:
+                    unit = self.queue.get_nowait()
+                except queue.Empty:
+                    break
+                units.append(unit)
+                size += len(unit.commands)
+            try:
+                self._send(units)
+            except Exception:
+                logger.exception("redis delegator: secondary %r", self.name)
+            finally:
+                for _ in units:
+                    self.queue.task_done()
+
+    def _send(self, units: list[_Unit]) -> None:
+        try:
+            pipe = self._backing.get().pipeline(transaction=False)
+            for unit in units:
+                for args in unit.commands:
+                    pipe.execute_command(*args)
+            replies = iter(pipe.execute(raise_on_error=False))
+        except Exception as e:
+            for unit in units:
+                self.count(
+                    unit.use_case,
+                    "dropped",
+                    len(unit.commands),
+                    "error",
+                    type(e).__name__,
+                )
+        else:
+            for unit in units:
+                errors = Counter(
+                    type(reply).__name__
+                    for reply in islice(replies, len(unit.commands))
+                    if isinstance(reply, Exception)
+                )
+                failed = sum(errors.values())
+                self.count(unit.use_case, "written", len(unit.commands) - failed)
+                for error, number in errors.items():
+                    self.count(unit.use_case, "dropped", number, "error", error)
+            if self._metrics is not None:
+                self._metrics.timing(
+                    "redis.delegator.secondary.lag",
+                    time.monotonic() - units[0].enqueued_at,
+                    tags={"secondary": self.name},
+                )
+        # Also when the batch failed: a slow secondary is when the queue grows
+        if self._metrics is not None:
+            self._metrics.gauge(
+                "redis.delegator.secondary.queue_depth",
+                self.queue.qsize(),
+                tags={"secondary": self.name},
+            )
+
+    def count(
+        self,
+        use_case: str,
+        name: str,
+        value: int,
+        reason: Optional[str] = None,
+        error: Optional[str] = None,
+    ) -> None:
+        """
+        Count writes for this secondary, including those that were never queued
+        """
+        if not value or self._metrics is None:
+            return
+        tags = {"use_case": use_case, "secondary": self.name}
+        if reason is not None:
+            tags["reason"] = reason
+        if error is not None:
+            tags["error"] = error
+        self._metrics.increment(f"redis.delegator.secondary.{name}", value, tags=tags)
+
+
+class _Secondary(NamedTuple):
+    worker: _Worker
+    exposure: float
+
+
+class DelegatorClient(RedisClient):
+    """
+    The use case client for a `delegator` cluster. Every command goes to the
+    primary; writes that succeed there are mirrored to each secondary that
+    selects them, by a background worker.
+
+    Behaves as the client of the primary's kind, so the concrete classes are
+    `StrictDelegatorClient` and `ClusterDelegatorClient`.
+    """
+
+    _kind = "delegator"
+    _secondaries: tuple[_Secondary, ...]
+
+    def __init__(
+        self, *args: Any, secondaries: Sequence[_Secondary], **kwargs: Any
+    ) -> None:
+        super().__init__(*args, **kwargs)
+        self._secondaries = tuple(secondaries)
+
+    def _prepare(self, args: Sequence[Any]) -> tuple[CommandInfo, tuple[Any, ...]]:
+        entry, sent_args = super()._prepare(args)
+        if entry.blocking:
+            raise UnsupportedCommandError(
+                f"{entry.name} is not supported on a delegator"
+            )
+        return entry, sent_args
+
+    def _send(
+        self, entry: CommandInfo, args: tuple[Any, ...], kwargs: Mapping[str, Any]
+    ) -> Any:
+        send = super()._send
+        [reply] = self._send_mirrored(
+            [(entry, args)], lambda: [send(entry, args, kwargs)]
+        )
+        return reply
+
+    def _send_pipeline(
+        self,
+        commands: Sequence[QueuedCommand],
+        transaction: bool,
+        send: Callable[[], list[Any]],
+    ) -> list[Any]:
+        send_pipeline = super()._send_pipeline
+        return self._send_mirrored(
+            [(command.entry, command.sent_args) for command in commands],
+            lambda: send_pipeline(commands, transaction, send),
+        )
+
+    def _send_mirrored(
+        self,
+        commands: Sequence[tuple[CommandInfo, tuple[Any, ...]]],
+        send: Callable[[], list[Any]],
+    ) -> list[Any]:
+        """
+        Call `send`, which returns one reply for each command, and mirror the
+        writes that succeeded
+        """
+        try:
+            replies = send()
+        except Exception as e:
+            if _unconfirmed(e):
+                self._mirror(commands, dropped="unconfirmed")
+            raise
+        ran = [
+            c for c, reply in zip(commands, replies) if not isinstance(reply, Exception)
+        ]
+        # A cluster pipeline gives these errors as replies instead of raising them
+        unconfirmed = [c for c, reply in zip(commands, replies) if _unconfirmed(reply)]
+        self._mirror(ran)
+        self._mirror(unconfirmed, dropped="unconfirmed")
+        return replies
+
+    def _mirror(
+        self,
+        commands: Sequence[tuple[CommandInfo, tuple[Any, ...]]],
+        dropped: Optional[str] = None,
+    ) -> None:
+        """
+        Queue the writes of one unit for each secondary whose exposure selects them,
+        or with `dropped`, count them as dropped for that reason
+        """
+        # Nothing here may fail a command that the primary has already answered
+        try:
+            writes = [
+                (args, _key_slots(entry, args))
+                for entry, args in commands
+                if entry.write or entry.name in _MIRRORED_SCRIPTS
+            ]
+            if not writes:
+                return
+            for worker, exposure in self._secondaries:
+                selected = [
+                    (args, slots)
+                    for args, slots in writes
+                    if _selected(slots[0] if slots else 0, exposure)
+                ]
+                worker.count(self.use_case, "skipped", len(writes) - len(selected))
+                if not selected:
+                    continue
+                if worker.is_cluster and any(
+                    len(set(slots)) != 1 for _, slots in selected
+                ):
+                    # A cluster rejects these, and on some redis-py versions fails
+                    # the whole batch.
+                    worker.count(self.use_case, "dropped", len(selected), "crossslot")
+                    continue
+                if dropped is not None:
+                    worker.count(self.use_case, "dropped", len(selected), dropped)
+                    continue
+                unit = _Unit(
+                    self.use_case, [args for args, _ in selected], time.monotonic()
+                )
+                if worker.put(unit):
+                    worker.count(self.use_case, "enqueued", len(selected))
+                else:
+                    worker.count(self.use_case, "dropped", len(selected), "queue_full")
+        except Exception:
+            logger.exception("redis delegator: mirroring for %r", self.use_case)
+
+
+class DelegatorClientPipeline(RedisClientPipeline):
+    """
+    The pipeline of a `DelegatorClient`
+    """
+
+    _use_case_client: DelegatorClient
+
+    def execute(self, raise_on_error: bool = True) -> list[Any]:
+        """
+        Send the queued commands to the primary and return its replies. The
+        commands that succeeded are copied to the secondaries, even when another
+        one failed.
+        """
+        queued = self._use_case_queue  # `reset` replaces the list, so this keeps it
+        replies = super().execute(False)
+        if raise_on_error:
+            for number, (command, reply) in enumerate(zip(queued, replies), 1):
+                if isinstance(reply, Exception):
+                    self.annotate_exception(reply, number, command.sent_args)
+                    raise reply
+        return replies
+
+
+class StrictDelegatorClientPipeline(DelegatorClientPipeline, StrictRedisClientPipeline):
+    """
+    The pipeline of a `StrictDelegatorClient`
+    """
+
+    def execute_command(self, *args: Any, **kwargs: Any) -> Any:
+        send = super().execute_command
+        if not self.watching or self.explicit_transaction:
+            return send(*args, **kwargs)  # only queued: `execute` mirrors it
+        # After WATCH, redis-py sends at once, on the connection it keeps for it.
+        [reply] = self._use_case_client._send_mirrored(
+            [(lookup_command(args), tuple(args))], lambda: [send(*args, **kwargs)]
+        )
+        return reply
+
+
+class ClusterDelegatorClientPipeline(
+    DelegatorClientPipeline, RedisClusterClientPipeline
+):
+    """
+    The pipeline of a `ClusterDelegatorClient`
+    """
+
+
+class StrictDelegatorClient(DelegatorClient, StrictRedisClient):
+    """
+    The delegator client when the primary is a `single` cluster
+    """
+
+    _pipeline_class = StrictDelegatorClientPipeline
+
+
+class ClusterDelegatorClient(DelegatorClient, RedisClusterClient):
+    """
+    The delegator client when the primary is a `cluster` cluster
+    """
+
+    _pipeline_class = ClusterDelegatorClientPipeline

@@ -5,6 +5,7 @@ Use-case based Redis client.
 
 - `StrictRedisClient` for single node
 - `RedisClusterClient` for a cluster
+- a `DelegatorClient` of the primary's kind for a delegator, see `delegator.py`
 
 Each command through this client basically does the same thing:
 1. Look up the command in the command table
@@ -64,7 +65,6 @@ from sentry_redis_tools.errors import (
     ConfigNotSetError,
     MissingTTLError,
     NoDefaultClusterError,
-    SentryRedisToolsError,
     UnknownUseCaseError,
     UnsupportedCommandError,
 )
@@ -72,6 +72,9 @@ from sentry_redis_tools.failover_redis import FailoverRedis
 from sentry_redis_tools.metrics import Metrics
 from sentry_redis_tools.retrying_cluster import RetryingRedisCluster
 from sentry_redis_tools.ttl import Violation, check_unit
+
+if TYPE_CHECKING:
+    from sentry_redis_tools.delegator import _Secondary, _Worker
 
 try:
     from redis.exceptions import RedisClusterException
@@ -137,7 +140,7 @@ class _Backing:
 # Attributes that `RedisClient.__init__` sets. `__getattr__` never forwards
 # them, so a client that was not initialized does not build a backing client.
 _OWN_ATTRIBUTES: frozenset[str] = frozenset(
-    ["use_case", "cluster_name", "_backing", "_metrics", "_ttl_policy"]
+    ["use_case", "cluster_name", "_backing", "_metrics", "_ttl_policy", "_secondaries"]
 )
 
 # Tag for metrics associated with a pipeline
@@ -830,6 +833,7 @@ _cache_lock = threading.Lock()
 _cache_state: Optional[object] = None
 _clients: dict[tuple[str, bool], RedisClient] = {}
 _backings: dict[tuple[str, bool], _Backing] = {}
+_workers: dict[str, _Worker] = {}
 
 
 def _get_backing(
@@ -868,43 +872,126 @@ def get_client(use_case: str, *, decode_responses: bool = True) -> RedisClient:
                 f"{_DEFAULT_CLUSTER!r} cluster"
             )
         cluster_name = _DEFAULT_CLUSTER
-    cluster = state.config.clusters[cluster_name]
-    if isinstance(cluster, DelegatorConfig):
-        raise SentryRedisToolsError(
-            f"use case {name!r} routes to delegator {cluster_name!r}, "
-            "which has no client yet"
-        )
 
     with _cache_lock:
         if _cache_state is not state:
             _clients.clear()
             _backings.clear()
+            _workers.clear()
             _cache_state = state
 
         key = (name, decode_responses)
         client = _clients.get(key)
         if client is not None:
             return client
-
-        backing = _get_backing(cluster_name, cluster, decode_responses)
-        args = (name, cluster_name, backing)
-        options: dict[str, Any] = {
-            "metrics": state.metrics,
-            "ttl_policy": state.ttl_policy_overrides.get(name, state.ttl_policy),
-        }
-        if isinstance(cluster, RedisClusterConfig):
-            if cluster.key_prefix is None:
-                client = RedisClusterClient(*args, **options)
-            else:
-                # only tests set a key_prefix
-                from sentry_redis_tools.prefixed_client import (
-                    PrefixedRedisClusterClient,
-                )
-
-                client = PrefixedRedisClusterClient(
-                    *args, key_prefix=cluster.key_prefix, **options
-                )
-        else:
-            client = StrictRedisClient(*args, **options)
+        client = _build_client(state, name, cluster_name, decode_responses)
         _clients[key] = client
-        return client
+
+    # Outside the lock, so that a slow metrics backend does not block other callers
+    cluster = state.config.clusters[cluster_name]
+    if state.metrics is not None and isinstance(cluster, DelegatorConfig):
+        _record_exposures(state.metrics, name, cluster)
+    return client
+
+
+def _build_client(
+    state: _config._State, use_case: str, cluster_name: str, decode_responses: bool
+) -> RedisClient:
+    """
+    Build the client of a use case. Call with `_cache_lock` held.
+    """
+    cluster = state.config.clusters[cluster_name]
+    options: dict[str, Any] = {
+        "metrics": state.metrics,
+        "ttl_policy": state.ttl_policy_overrides.get(use_case, state.ttl_policy),
+    }
+    if isinstance(cluster, DelegatorConfig):
+        from sentry_redis_tools.delegator import (
+            ClusterDelegatorClient,
+            DelegatorClient,
+            StrictDelegatorClient,
+        )
+
+        [primary] = [member for member in cluster.clusters if member.primary]
+        primary_config = _member(state, primary.name)
+        client_class: type[DelegatorClient] = (
+            ClusterDelegatorClient
+            if isinstance(primary_config, RedisClusterConfig)
+            else StrictDelegatorClient
+        )
+        return client_class(
+            use_case,
+            cluster_name,
+            _get_backing(primary.name, primary_config, decode_responses),
+            secondaries=_build_secondaries(state, cluster),
+            **options,
+        )
+
+    args = (
+        use_case,
+        cluster_name,
+        _get_backing(cluster_name, cluster, decode_responses),
+    )
+    if isinstance(cluster, RedisClusterConfig):
+        if cluster.key_prefix is None:
+            return RedisClusterClient(*args, **options)
+        # only tests set a key_prefix
+        from sentry_redis_tools.prefixed_client import PrefixedRedisClusterClient
+
+        return PrefixedRedisClusterClient(
+            *args, key_prefix=cluster.key_prefix, **options
+        )
+    return StrictRedisClient(*args, **options)
+
+
+def _member(state: _config._State, name: str) -> ClusterConfig:
+    cluster = state.config.clusters[name]
+    # `set_config` refuses a delegator as a member of another
+    assert not isinstance(cluster, DelegatorConfig)
+    return cluster
+
+
+def _build_secondaries(
+    state: _config._State, delegator: DelegatorConfig
+) -> list[_Secondary]:
+    """
+    Build the secondaries of a delegator. Call with `_cache_lock` held.
+    """
+    from sentry_redis_tools.delegator import _Secondary, _Worker
+
+    secondaries = []
+    for member in delegator.clusters:
+        if member.primary:
+            continue
+        # `set_config` requires an exposure on each secondary
+        assert member.exposure is not None
+        worker = _workers.get(member.name)
+        if worker is None:
+            config = _member(state, member.name)
+            worker = _Worker(
+                member.name,
+                # Replies are only counted, so bytes save the decoding
+                _get_backing(member.name, config, False),
+                isinstance(config, RedisClusterConfig),
+                state.metrics,
+            )
+            _workers[member.name] = worker
+        secondaries.append(_Secondary(worker, member.exposure))
+    return secondaries
+
+
+def _record_exposures(
+    metrics: Metrics, use_case: str, delegator: DelegatorConfig
+) -> None:
+    [primary] = [member for member in delegator.clusters if member.primary]
+    for member in delegator.clusters:
+        if member.exposure is not None:
+            metrics.gauge(
+                "redis.delegator.config",
+                member.exposure,
+                tags={
+                    "use_case": use_case,
+                    "primary": primary.name,
+                    "secondary": member.name,
+                },
+            )
