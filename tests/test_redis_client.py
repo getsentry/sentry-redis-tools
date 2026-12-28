@@ -5,6 +5,7 @@ import os
 import random
 import socket
 import threading
+import uuid
 from dataclasses import dataclass
 from typing import Any, Callable, Iterator, Optional, Sequence, Union
 from unittest import mock
@@ -41,6 +42,7 @@ from sentry_redis_tools.delegator import (
 )
 from sentry_redis_tools.redis_client import QueuedCommand
 from sentry_redis_tools.retrying_cluster import ClusterError
+from sentry_redis_tools.testing import drain_delegators
 from tests.conftest import initialize_redis_cluster
 from tests.recording_metrics import MetricCall, RecordingMetrics
 
@@ -85,12 +87,7 @@ def restore_config(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     monkeypatch.setattr(config_module, "_state", state)
     yield
     # Mirrored writes must not land in the next test.
-    _drain()
-
-
-def _drain() -> None:
-    for worker in list(redis_client_module._workers.values()):
-        worker.queue.join()
+    drain_delegators()
 
 
 def _delegator(
@@ -974,7 +971,7 @@ def test_registered_script_runs_after_script_flush(
     assert script(keys=["k"], args=[1]) == 1
     # A delegator's secondary shares the server's script cache: its mirrored
     # `EVAL` must not arrive after the flush.
-    _drain()
+    drain_delegators()
     _flush_scripts(kind)
     assert not _script_exists(kind, "k", script.sha)
     # `EVALSHA` fails with `NOSCRIPT`, and `EVAL` runs and caches it.
@@ -1741,7 +1738,7 @@ def test_delegator_mirrors_a_mixed_workload(
 ) -> None:
     client = _delegator_metrics(metrics, primary, secondary)
     _workload(client, transactions=primary is SINGLE)
-    _drain()
+    drain_delegators()
     expected = _snapshot(_plain_of(primary))
     assert expected["{c}new"] == (b"x", True)
     assert expected["{b}gone"] == (None, False)
@@ -1757,7 +1754,7 @@ def test_delegator_moves_hash_tags_together(metrics: RecordingMetrics) -> None:
         for j in range(3):
             pipe.set(f"{{{tag}}}:{j}", "v", ex=100)
         pipe.execute()
-    _drain()
+    drain_delegators()
     secondary = _plain_db1()
     mirrored = {
         tag: secondary.exists(*[f"{{{tag}}}:{j}" for j in range(3)]) for tag in tags
@@ -1787,7 +1784,7 @@ def test_delegator_mirrors_to_each_secondary_by_its_exposure(
     client.set("{a}k", "v", ex=100)
     # No keys, so slot 0: the first slot that any exposure above 0 selects.
     client.eval("return redis.call('set', 'e', '1')", 0)
-    _drain()
+    drain_delegators()
     assert _plain_db1().exists("{a}k", "e") == 0
     assert _plain_cluster().get("{a}k") == b"v"
     assert [
@@ -1805,7 +1802,7 @@ def test_delegator_mirrors_nothing_when_the_primary_fails(
     with pytest.raises(ResponseError):
         # On the secondary, which has no "s", this would make a list.
         client.lpush("s", "x")
-    _drain()
+    drain_delegators()
     assert _plain_db1().exists("s") == 0
     assert _delegator_calls(metrics, "enqueued") == []
     assert _delegator_calls(metrics, "dropped") == []
@@ -1833,7 +1830,7 @@ def test_delegator_does_not_mirror_reads(metrics: RecordingMetrics) -> None:
     client = _delegator_metrics(metrics)
     client.get("k")
     client.pipeline(transaction=False).get("k").exists("k").execute()
-    _drain()
+    drain_delegators()
     assert _delegator_calls(metrics, "enqueued") == []
 
 
@@ -1853,7 +1850,7 @@ def test_delegator_pipeline_error_mirrors_the_rest(
         ResponseError, match=r"^Command # 2 \(LPUSH \{a\}s x\) of pipeline caused error"
     ):
         pipe.execute()
-    _drain()
+    drain_delegators()
     assert _plain_db1().mget("{a}1", "{a}s", "{a}2") == [b"1", None, b"2"]
     # A mirrored LPUSH would succeed on the secondary and make "{a}s" a list.
     assert _plain_db1().exists("{a}s") == 0
@@ -1878,7 +1875,7 @@ def test_delegator_drops_a_whole_unit_when_the_queue_is_full(
     pipe = client.pipeline(transaction=False)
     assert pipe.incr("m").expire("m", 100).execute() == [1, True]
     held_workers.set()
-    _drain()
+    drain_delegators()
     secondary = _plain_db1()
     assert secondary.get("first") == b"1"
     assert (secondary.get("n"), secondary.ttl("n") > 0) == (b"1", True)
@@ -1898,7 +1895,7 @@ def test_delegator_reports_the_queue_depth_after_each_batch(
     client.set("a", "1", ex=100)
     client.set("b", "1", ex=100)
     held_workers.set()
-    _drain()
+    drain_delegators()
     assert _delegator_calls(metrics, "queue_depth") == [
         (1, {"secondary": "secondary"}),
         (0, {"secondary": "secondary"}),
@@ -1911,7 +1908,7 @@ def test_delegator_drops_a_batch_when_the_secondary_fails(
     down = {**SINGLE, "port": _closed_port(), "client_args": {"_retries": 0}}
     client = _delegator_metrics(metrics, secondary=down)
     assert client.set("k", "v", ex=100)
-    _drain()
+    drain_delegators()
     assert _plain("single").get("k") == b"v"
     assert _delegator_calls(metrics, "dropped") == [
         (
@@ -1936,7 +1933,7 @@ def test_delegator_counts_commands_that_fail_on_the_secondary(
     _plain_db1().set("l", "v")
     pipe = client.pipeline(transaction=False)
     assert pipe.rpush("l", "x").set("k", "1").execute() == [1, True]
-    _drain()
+    drain_delegators()
     tags = {"use_case": "uc", "secondary": "secondary"}
     assert _delegator_calls(metrics, "written") == [(1, tags)]
     assert _delegator_calls(metrics, "dropped") == [
@@ -1992,7 +1989,7 @@ def test_delegator_counts_writes_the_primary_may_have_run(
     with mock.patch(patched, side_effect=error()):
         with pytest.raises(error):
             call(client)
-    _drain()
+    drain_delegators()
     assert _plain_db1().exists("n", "m") == 0
     assert _delegator_calls(metrics, "dropped") == [
         (count, {"use_case": "uc", "secondary": "secondary", "reason": "unconfirmed"})
@@ -2041,7 +2038,7 @@ def test_delegator_mirrors_writes_between_watch_and_multi(
         pipe.multi()
         pipe.set("k", "2")
         assert pipe.execute() == [True]
-    _drain()
+    drain_delegators()
     assert _plain_db1().mget("w", "k") == [b"1", b"2"]
     # Each once: the write after `MULTI` is not also mirrored when it is queued.
     assert [value for value, _ in _delegator_calls(metrics, "enqueued")] == [1, 1]
@@ -2072,7 +2069,7 @@ def test_delegator_drops_cross_slot_units_for_a_cluster_secondary(
     # Both units are queued before the worker sends anything, so they would
     # share a batch.
     held_workers.set()
-    _drain()
+    drain_delegators()
     plain = _plain_cluster()
     assert plain.get("{a}ok") == b"1"
     assert [plain.exists(key) for key in ("a", "b", "e")] == [0, 0, 0]
@@ -2086,9 +2083,111 @@ def test_delegator_mirrors_cross_slot_writes_to_a_single_secondary(
 ) -> None:
     client = _delegator_metrics(metrics)
     client.mset({"a": "1", "b": "2"})
-    _drain()
+    drain_delegators()
     assert _plain_db1().mget("a", "b") == [b"1", b"2"]
     assert _delegator_calls(metrics, "dropped") == []
+
+
+# A secondary on another server than the primary: two databases of one server share
+# its script cache.
+_TWO_SERVERS = pytest.mark.parametrize(
+    "primary,secondary",
+    [(SINGLE, CLUSTER), (CLUSTER, SINGLE)],
+    ids=["single-to-cluster", "cluster-to-single"],
+)
+
+
+def _load_on_primary(primary: dict[str, Any], script: str) -> str:
+    """
+    Remove every script, then load `script` on the primary with a plain client
+    """
+    _flush_scripts("single")
+    _flush_scripts("cluster")
+    ports = [SINGLE_PORT] if primary is SINGLE else CLUSTER_PORTS
+    [sha] = {redis.StrictRedis(port=port).script_load(script) for port in ports}
+    return str(sha)
+
+
+@_TWO_SERVERS
+@pytest.mark.parametrize("source", ["register_script", "SCRIPT LOAD", "EVAL"])
+def test_delegator_sends_evalsha_as_eval(
+    metrics: RecordingMetrics,
+    primary: dict[str, Any],
+    secondary: dict[str, Any],
+    source: str,
+) -> None:
+    client = _delegator_metrics(metrics, primary, secondary)
+    # A body for each case, since the client remembers bodies for the whole process
+    script = f"return redis.call('append', KEYS[1], ARGV[1]) -- {source} {primary}"
+    sha = _load_on_primary(primary, script)
+    if source == "register_script":
+        client.register_script(script)
+    elif source == "SCRIPT LOAD":
+        client.script_load(script)
+    else:
+        client.eval(script, 1, "other", "x")
+    pipe = client.pipeline(transaction=False)
+    pipe.set("k", "a", ex=100)
+    pipe.execute_command("EVALSHA", sha.upper().encode(), 1, "k", "b")
+    pipe.append("k", "c")
+    assert pipe.execute() == [True, 2, 3]
+    drain_delegators()
+    assert _plain_of(secondary).get("k") == b"abc"
+    assert _delegator_calls(metrics, "dropped") == []
+
+
+@_TWO_SERVERS
+def test_delegator_mirrors_a_lock_release_after_a_config_change(
+    metrics: RecordingMetrics, primary: dict[str, Any], secondary: dict[str, Any]
+) -> None:
+    # redis-py registers the scripts of a lock class once in a process
+    for _ in range(2):
+        client = _delegator_metrics(metrics, primary, secondary)
+        _load_on_primary(primary, Lock.LUA_RELEASE_SCRIPT)
+        lock = client.lock("lk", timeout=100)
+        assert lock.acquire()
+        drain_delegators()
+        assert _plain_of(secondary).exists("lk")
+        lock.release()
+        drain_delegators()
+        assert not _plain_of(secondary).exists("lk")
+
+
+def test_delegator_drops_a_script_with_an_unknown_body(
+    metrics: RecordingMetrics, caplog: pytest.LogCaptureFixture
+) -> None:
+    client = _delegator_metrics(metrics, SINGLE, CLUSTER)
+    # The log is once per process, so each run needs its own script.
+    script = f"return redis.call('incr', KEYS[1]) -- {uuid.uuid4()}"
+    sha = _load_on_primary(SINGLE, script)
+    for expected in (1, 2):
+        pipe = client.pipeline(transaction=False)
+        pipe.execute_command("EVALSHA", sha, 1, "n")
+        pipe.set("k", expected, ex=100)
+        assert pipe.execute() == [expected, True]
+    drain_delegators()
+    assert _plain_cluster().get("k") == b"2"
+    assert not _plain_cluster().exists("n")
+    tags = {"use_case": "uc", "secondary": "secondary"}
+    assert (
+        _delegator_calls(metrics, "dropped")
+        == [(1, {**tags, "reason": "noscript"})] * 2
+    )
+    assert _delegator_calls(metrics, "enqueued") == [(1, tags)] * 2
+    [message] = [r.getMessage() for r in caplog.records]
+    assert "'uc'" in message and sha in message
+
+
+def test_drain_delegators_raises_after_the_timeout(
+    metrics: RecordingMetrics, held_workers: threading.Event
+) -> None:
+    client = _delegator_metrics(metrics)
+    client.set("k", "v", ex=100)
+    with pytest.raises(TimeoutError):
+        drain_delegators(timeout=0.01)
+    held_workers.set()
+    drain_delegators()
+    assert _plain_db1().get("k") == b"v"
 
 
 class _StrKey(str, enum.Enum):
@@ -2191,7 +2290,7 @@ def test_delegator_random_writes(metrics: RecordingMetrics, seed: int) -> None:
             pipe.execute_command(*_random_write(rng))
         replies = pipe.execute(raise_on_error=False)
         succeeded += sum(not isinstance(reply, Exception) for reply in replies)
-    _drain()
+    drain_delegators()
     counts = {
         name: sum(value for value, _ in _delegator_calls(metrics, name))
         for name in ("skipped", "enqueued", "written", "dropped")
@@ -2221,7 +2320,7 @@ def test_delegator_metrics(
     assert client.set("k", "v", ex=60)
     # So that the worker's metrics come after the client's
     held_workers.set()
-    _drain()
+    drain_delegators()
     use_case = {"use_case": "uc", "secondary": "secondary"}
     secondary = {"secondary": "secondary"}
     assert [

@@ -38,6 +38,8 @@ from sentry_redis_tools.redis_client import (
     StrictRedisClient,
     StrictRedisClientPipeline,
     _Backing,
+    _remember_script,
+    _script_bodies,
 )
 from sentry_redis_tools.retrying_cluster import ClusterError
 
@@ -53,6 +55,8 @@ __all__ = [
 logger = logging.getLogger(__name__)
 
 _MIRRORED_SCRIPTS = frozenset(["EVAL", "EVALSHA"])
+# Commands that carry a script body, and its index in `normalize_args(args)`
+_SCRIPT_BODY_INDEX = {"EVAL": 1, "SCRIPT LOAD": 2}
 # Units each secondary's queue holds
 _QUEUE_SIZE = 10_000
 # Commands the worker sends in one pipeline, unless one unit is larger
@@ -106,6 +110,35 @@ def _key_slots(entry: CommandInfo, args: Sequence[Any]) -> list[int]:
     return [_key_slot(words[i]) for i in key_positions(entry, args)]
 
 
+# (use case, sha) pairs already logged
+_logged_unknown_scripts: set[tuple[str, str]] = set()
+
+
+def _secondary_args(
+    use_case: str, entry: CommandInfo, args: tuple[Any, ...]
+) -> Optional[tuple[Any, ...]]:
+    """
+    The arguments to send to a secondary: `EVALSHA` becomes `EVAL`, since the
+    secondary may not have the script. None when the script's body is not known.
+    """
+    if entry.name != "EVALSHA":
+        return args
+    _, sha, *rest = normalize_args(args)
+    sha = (sha.decode() if isinstance(sha, bytes) else str(sha)).lower()
+    body = _script_bodies.get(sha)
+    if body is not None:
+        return ("EVAL", body, *rest)
+    if (use_case, sha) not in _logged_unknown_scripts:
+        _logged_unknown_scripts.add((use_case, sha))
+        logger.warning(
+            "redis use case %r: script %s is not mirrored, its body is not known. "
+            "Run it with `register_script`.",
+            use_case,
+            sha,
+        )
+    return None
+
+
 def _selected(slot: int, exposure: float) -> bool:
     # Fibonacci hashing (10127 ≈ 16384/φ, odd) spreads the mirrored slots over every
     # node of the secondary, so a low exposure does not make one node hot.
@@ -144,6 +177,15 @@ class _Worker:
         except queue.Full:
             return False
         return True
+
+    def drain(self, timeout: float) -> bool:
+        """
+        Wait until every queued unit is sent, or return False after `timeout` seconds
+        """
+        with self.queue.all_tasks_done:
+            return self.queue.all_tasks_done.wait_for(
+                lambda: not self.queue.unfinished_tasks, timeout
+            )
 
     def _run(self) -> None:
         while True:
@@ -256,6 +298,12 @@ class DelegatorClient(RedisClient):
             raise UnsupportedCommandError(
                 f"{entry.name} is not supported on a delegator"
             )
+        index = _SCRIPT_BODY_INDEX.get(entry.name)
+        if index is not None:
+            words = normalize_args(sent_args)
+            body = words[index] if len(words) > index else None
+            if isinstance(body, (str, bytes)):
+                _remember_script(body)
         return entry, sent_args
 
     def _send(
@@ -315,7 +363,7 @@ class DelegatorClient(RedisClient):
         # Nothing here may fail a command that the primary has already answered
         try:
             writes = [
-                (args, _key_slots(entry, args))
+                (_secondary_args(self.use_case, entry, args), _key_slots(entry, args))
                 for entry, args in commands
                 if entry.write or entry.name in _MIRRORED_SCRIPTS
             ]
@@ -340,13 +388,16 @@ class DelegatorClient(RedisClient):
                 if dropped is not None:
                     worker.count(self.use_case, "dropped", len(selected), dropped)
                     continue
-                unit = _Unit(
-                    self.use_case, [args for args, _ in selected], time.monotonic()
+                known = [args for args, _ in selected if args is not None]
+                worker.count(
+                    self.use_case, "dropped", len(selected) - len(known), "noscript"
                 )
-                if worker.put(unit):
-                    worker.count(self.use_case, "enqueued", len(selected))
+                if not known:
+                    continue
+                if worker.put(_Unit(self.use_case, known, time.monotonic())):
+                    worker.count(self.use_case, "enqueued", len(known))
                 else:
-                    worker.count(self.use_case, "dropped", len(selected), "queue_full")
+                    worker.count(self.use_case, "dropped", len(known), "queue_full")
         except Exception:
             logger.exception("redis delegator: mirroring for %r", self.use_case)
 
