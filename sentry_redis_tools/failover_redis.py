@@ -26,7 +26,7 @@ def _sentry_wrap_with_retry(
             try:
                 return get_wrapped_fn()(*args, **kwargs)
             except (
-                # Caught during the inital phase of failver when writes are
+                # Caught during the initial phase of failover when writes are
                 # paused on primary
                 ReadOnlyError,
                 # When the connection to primary is dropped and the one to the
@@ -64,7 +64,7 @@ class FailoverRedis(StrictRedis):  # type: ignore
 
     1. The primary will internally start a CLIENT PAUSE WRITE, which will pause
     incoming writes and prevent the accumulation of new data in the replication
-    stream. From this point all writes to the primary instance fails with
+    stream. From this point all writes to the primary instance fail with
     ReadOnlyError.
 
     2. The primary will monitor its replicas, waiting for a replica to indicate
@@ -105,7 +105,7 @@ class FailoverRedis(StrictRedis):  # type: ignore
     ):
         if _retries < 0:
             raise ValueError(
-                f"Number of retries must non negative integer: _retries={_retries}"
+                f"Number of retries must be a non negative integer: _retries={_retries}"
             )
         self._retries = _retries
 
