@@ -3,8 +3,12 @@ import gc
 import logging
 import os
 import random
+import signal
 import socket
+import subprocess
+import sys
 import threading
+import time
 import uuid
 from dataclasses import dataclass
 from typing import Any, Callable, Iterator, Optional, Sequence, Union
@@ -2188,6 +2192,204 @@ def test_drain_delegators_raises_after_the_timeout(
     held_workers.set()
     drain_delegators()
     assert _plain_db1().get("k") == b"v"
+
+
+def test_delegator_worker_of_an_old_config_sends_its_queue_then_stops(
+    metrics: RecordingMetrics,
+    monkeypatch: pytest.MonkeyPatch,
+    held_workers: threading.Event,
+) -> None:
+    monkeypatch.setattr(delegator_module, "_IDLE_SECONDS", 0.05)
+    old = _delegator_metrics(metrics)
+    old.set("a", "1", ex=100)
+    [secondary] = old._secondaries
+    thread = secondary.worker._thread
+    set_config({"clusters": {"default": SINGLE}}, ttl_policy=TtlPolicy.REPORT)
+    get_client("uc")
+    held_workers.set()
+    drain_delegators()
+    assert _plain_db1().get("a") == b"1"
+    thread.join(5)
+    assert not thread.is_alive()
+    # A caller can still hold the old client
+    old.set("b", "1", ex=100)
+    drain_delegators()
+    assert _plain_db1().get("b") == b"1"
+
+
+def test_delegator_sends_a_write_that_arrives_as_its_worker_stops(
+    metrics: RecordingMetrics, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(delegator_module, "_IDLE_SECONDS", 0.01)
+    client = _delegator_metrics(metrics)
+    [secondary] = client._secondaries
+    is_empty = secondary.worker.queue.empty
+    writer = threading.Thread(target=client.incr, args=("n",))
+    started = threading.Event()
+
+    def empty() -> bool:
+        # The worker checks this right before it stops, so write between the two
+        result: bool = is_empty()
+        if not started.is_set():
+            writer.start()
+            writer.join(0.2)
+            started.set()
+        return result
+
+    monkeypatch.setattr(secondary.worker.queue, "empty", empty)
+    client.incr("n")
+    assert started.wait(5)
+    writer.join(5)
+    drain_delegators()
+    assert _plain_db1().get("n") == b"2"
+
+
+def test_delegator_sends_a_write_queued_when_no_thread_could_start(
+    metrics: RecordingMetrics,
+) -> None:
+    client = _delegator_metrics(metrics)
+    with mock.patch("threading.Thread.start", side_effect=RuntimeError):
+        assert client.incr("n") == 1
+    assert client.incr("n") == 2
+    drain_delegators()
+    assert _plain_db1().get("n") == b"2"
+
+
+def test_delegator_in_a_forked_child(
+    metrics: RecordingMetrics, held_workers: threading.Event
+) -> None:
+    client = _delegator_metrics(metrics)
+    client.incr("parent")
+    [secondary] = client._secondaries
+    # As if other threads held them at the time of the fork
+    locks = [
+        redis_client_module._cache_lock,
+        secondary.worker._lock,
+        secondary.worker._backing._lock,
+    ]
+    for lock in locks:
+        lock.acquire()
+    pid = os.fork()
+    if pid == 0:
+        status = 1
+        try:
+            signal.alarm(10)  # ends a child that waits for a lock
+            held_workers.set()
+            get_client("uc").incr("child")
+            drain_delegators()
+            status = 0
+        finally:
+            os._exit(status)
+    for lock in locks:
+        lock.release()
+    assert os.waitpid(pid, 0)[1] == 0
+    secondary_db = _plain_db1()
+    assert (secondary_db.get("child"), secondary_db.get("parent")) == (b"1", None)
+    held_workers.set()
+    drain_delegators()
+    assert secondary_db.get("parent") == b"1"
+
+
+_EXIT_SCRIPT = """
+import atexit, multiprocessing, sys, time
+from sentry_redis_tools import delegator, get_client, set_config
+from sentry_redis_tools.config import TtlPolicy
+from sentry_redis_tools.testing import drain_delegators
+from tests.recording_metrics import RecordingMetrics
+
+config, delay, process = {config!r}, {delay}, {process!r}
+
+class Printing(RecordingMetrics):
+    def increment(self, name, value=1, tags=None):
+        if name.endswith("secondary.dropped"):
+            print(tags["reason"], value, flush=True)
+
+send = delegator._Worker._send
+
+def slow(self, units):
+    time.sleep(delay)
+    send(self, units)
+
+def main():
+    delegator._Worker._send = slow
+    set_config(config, metrics=Printing(), ttl_policy=TtlPolicy.REPORT)
+    # Set before the first write, so it runs after the workers are closed
+    atexit.register(lambda: get_client("uc").incr("late"))
+    for _ in range(300):
+        get_client("uc").incr("n")
+
+if process == "main":
+    main()
+else:
+    # The child must set its own exit hook, although its parent already set one
+    set_config(config, ttl_policy=TtlPolicy.REPORT)
+    get_client("uc").incr("parent")
+    drain_delegators()
+    child = multiprocessing.get_context("fork").Process(target=main)
+    child.start()
+    child.join()
+"""
+
+
+@pytest.mark.parametrize("process", ["main", "multiprocessing"])
+@pytest.mark.parametrize(
+    "delay,sent,dropped", [(0.2, 300, 1), (60, 0, 301)], ids=["sent", "too-slow"]
+)
+def test_delegator_sends_or_counts_queued_writes_at_exit(
+    process: str, delay: float, sent: int, dropped: int
+) -> None:
+    config = _config("single", True)
+    _flush("single")
+    script = _EXIT_SCRIPT.format(config=config, delay=delay, process=process)
+    start = time.monotonic()
+    result = subprocess.run(
+        [sys.executable, "-c", script], capture_output=True, text=True, timeout=30
+    )
+    assert result.returncode == 0, result.stderr
+    assert time.monotonic() - start < 10
+    assert int(_plain_db1().get("n") or 0) == sent
+    counted = [line.split() for line in result.stdout.splitlines()]
+    assert {reason for reason, _ in counted} == {"shutdown"}
+    assert sum(int(value) for _, value in counted) == dropped
+
+
+_EXIT_HOOK_SCRIPT = """
+import atexit, time
+from sentry_redis_tools import delegator, get_client, set_config
+from sentry_redis_tools.config import TtlPolicy
+
+delegator._IDLE_SECONDS = 0.05
+set_config({config!r}, ttl_policy=TtlPolicy.REPORT)
+client = get_client("uc")
+client.incr("n")
+[secondary] = client._secondaries
+while secondary.worker._thread is not None:
+    time.sleep(0.01)
+
+send = delegator._Worker._send
+
+def slow(self, units):
+    # Without this, the write can be sent before the process ends by chance
+    time.sleep(0.2)
+    send(self, units)
+
+delegator._Worker._send = slow
+# Set after the first write, so it runs before the workers are closed
+atexit.register(lambda: client.incr("n"))
+"""
+
+
+def test_delegator_sends_a_write_from_an_exit_hook_after_its_thread_stopped() -> None:
+    config = _config("single", True)
+    _flush("single")
+    result = subprocess.run(
+        [sys.executable, "-c", _EXIT_HOOK_SCRIPT.format(config=config)],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert result.returncode == 0, result.stderr
+    assert _plain_db1().get("n") == b"2"
 
 
 class _StrKey(str, enum.Enum):

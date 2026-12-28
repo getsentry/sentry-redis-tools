@@ -127,6 +127,9 @@ class _Backing:
 
     def __init__(self, factory: Callable[[], Any]) -> None:
         self._factory = factory
+        self.reset()
+
+    def reset(self) -> None:
         self._lock = threading.Lock()
         self.client: Any = None
 

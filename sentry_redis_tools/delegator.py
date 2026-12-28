@@ -8,11 +8,15 @@ secondary.
 
 from __future__ import annotations
 
+import atexit
 import binascii
+import contextlib
 import logging
+import os
 import queue
 import threading
 import time
+import weakref
 from collections import Counter
 from itertools import islice
 from typing import Any, Callable, Mapping, NamedTuple, Optional, Sequence
@@ -21,6 +25,7 @@ from redis.connection import Encoder
 from redis.exceptions import ConnectionError as RedisConnectionError
 from redis.exceptions import TimeoutError as RedisTimeoutError
 
+from sentry_redis_tools import redis_client as _redis_client
 from sentry_redis_tools.commands import (
     CommandInfo,
     key_positions,
@@ -61,6 +66,11 @@ _SCRIPT_BODY_INDEX = {"EVAL": 1, "SCRIPT LOAD": 2}
 _QUEUE_SIZE = 10_000
 # Commands the worker sends in one pipeline, unless one unit is larger
 _BATCH_SIZE = 100
+# A worker's thread stops after this long with nothing to send. This also ends the
+# threads of workers that a config change replaced.
+_IDLE_SECONDS = 5.0
+# How long the process waits at exit for all workers together
+_EXIT_SECONDS = 2.0
 
 
 def _unconfirmed(error: object) -> bool:
@@ -147,7 +157,8 @@ def _selected(slot: int, exposure: float) -> bool:
 
 class _Worker:
     """
-    Sends the units queued for one secondary, in queue order
+    Sends the units queued for one secondary, in queue order. The thread starts when a
+    unit is queued and stops after `_IDLE_SECONDS` without one.
     """
 
     def __init__(
@@ -155,28 +166,46 @@ class _Worker:
     ) -> None:
         self.name = name
         self.is_cluster = is_cluster
-        self.queue: queue.Queue[_Unit] = queue.Queue(_QUEUE_SIZE)
         self._backing = backing
         self._metrics = metrics
+        self._reset()
+        _all_workers.add(self)
+
+    def _reset(self) -> None:
+        self.queue: queue.Queue[_Unit] = queue.Queue(_QUEUE_SIZE)
+        self._sending: list[_Unit] = []
         self._thread: Optional[threading.Thread] = None
+        self._closed = False
+        # Held to queue a unit and to stop the thread, so that no unit is queued just
+        # as the thread stops
         self._lock = threading.Lock()
 
-    def put(self, unit: _Unit) -> bool:
+    def put(self, unit: _Unit) -> Optional[str]:
         """
-        Queue `unit`, or return False when the queue is full
+        Queue `unit`, or return the reason why it is dropped
         """
-        if self._thread is None:
-            with self._lock:
-                if self._thread is None:
-                    self._thread = threading.Thread(
-                        target=self._run, name=f"delegator-{self.name}", daemon=True
-                    )
-                    self._thread.start()
-        try:
-            self.queue.put_nowait(unit)
-        except queue.Full:
-            return False
-        return True
+        global _exit_hook_set
+        with self._lock:
+            if self._closed:
+                return "shutdown"
+            try:
+                self.queue.put_nowait(unit)
+            except queue.Full:
+                return "queue_full"
+            if self._thread is None:
+                thread = threading.Thread(
+                    target=self._run, name=f"delegator-{self.name}", daemon=True
+                )
+                thread.start()
+                self._thread = thread
+                if not _exit_hook_set:
+                    _exit_hook_set = True
+                    # Not at import: a multiprocessing child clears the hooks it
+                    # inherits. A plain os.fork child keeps them, so remove the
+                    # inherited one first.
+                    atexit.unregister(_close_workers)
+                    atexit.register(_close_workers)
+        return None
 
     def drain(self, timeout: float) -> bool:
         """
@@ -187,9 +216,40 @@ class _Worker:
                 lambda: not self.queue.unfinished_tasks, timeout
             )
 
+    def close(self, timeout: float) -> None:
+        """
+        Refuse new units, and count those not sent within `timeout` seconds as dropped
+        """
+        with self._lock:
+            self._closed = True
+        if self.drain(timeout):
+            return
+        units = list(self._sending)
+        with contextlib.suppress(queue.Empty):
+            while True:
+                units.append(self.queue.get_nowait())
+        for unit in units:
+            self.count(unit.use_case, "dropped", len(unit.commands), "shutdown")
+
+    def reset_after_fork(self) -> None:
+        """
+        Start again in a forked child. The parent still sends what it has queued.
+        """
+        self._reset()
+        # The parent's thread may have been using or building the client
+        self._backing.reset()
+
     def _run(self) -> None:
         while True:
-            units = [self.queue.get()]
+            try:
+                units = [self.queue.get(timeout=_IDLE_SECONDS)]
+            except queue.Empty:
+                with self._lock:
+                    if self.queue.empty():
+                        self._thread = None
+                        return
+                continue
+            self._sending = units
             size = len(units[0].commands)
             while size < _BATCH_SIZE:
                 try:
@@ -203,6 +263,7 @@ class _Worker:
             except Exception:
                 logger.exception("redis delegator: secondary %r", self.name)
             finally:
+                self._sending = []
                 for _ in units:
                     self.queue.task_done()
 
@@ -266,6 +327,32 @@ class _Worker:
         if error is not None:
             tags["error"] = error
         self._metrics.increment(f"redis.delegator.secondary.{name}", value, tags=tags)
+
+
+# Every worker in the process, also those that a config change replaced
+_all_workers: weakref.WeakSet[_Worker] = weakref.WeakSet()
+_exit_hook_set = False
+
+
+def _close_workers() -> None:
+    deadline = time.monotonic() + _EXIT_SECONDS
+    for worker in list(_all_workers):
+        try:
+            worker.close(deadline - time.monotonic())
+        except Exception:
+            logger.exception("redis delegator: closing %r", worker.name)
+
+
+def _reset_after_fork() -> None:
+    global _exit_hook_set
+    _exit_hook_set = False
+    # Another thread of the parent may have held it
+    _redis_client._cache_lock = threading.Lock()
+    for worker in list(_all_workers):
+        worker.reset_after_fork()
+
+
+os.register_at_fork(after_in_child=_reset_after_fork)
 
 
 class _Secondary(NamedTuple):
@@ -394,10 +481,11 @@ class DelegatorClient(RedisClient):
                 )
                 if not known:
                     continue
-                if worker.put(_Unit(self.use_case, known, time.monotonic())):
+                reason = worker.put(_Unit(self.use_case, known, time.monotonic()))
+                if reason is None:
                     worker.count(self.use_case, "enqueued", len(known))
                 else:
-                    worker.count(self.use_case, "dropped", len(known), "queue_full")
+                    worker.count(self.use_case, "dropped", len(known), reason)
         except Exception:
             logger.exception("redis delegator: mirroring for %r", self.use_case)
 
