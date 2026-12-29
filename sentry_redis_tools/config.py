@@ -207,7 +207,7 @@ _CLUSTER_FIELDS: _Fields = {
 }
 _DELEGATOR_FIELDS: _Fields = {"clusters": (list, _REQUIRED)}
 # `exposure` is checked on its own: an int or a float, from 0.0 to 1.0.
-_MEMBER_FIELDS: _Fields = {
+_DELEGATOR_MEMBER_FIELDS: _Fields = {
     "name": (str, _REQUIRED),
     "primary": (bool, _REQUIRED),
     "exposure": (object, None),
@@ -263,11 +263,11 @@ def _parse_config(
     routes = values.get("routes")
 
     clusters: dict[str, Union[ClusterConfig, DelegatorConfig]] = {}
-    all_clusters = raw_clusters or {}
-    for name, entry in all_clusters.items():
-        cluster = _parse_cluster(f"clusters.{name}", entry, all_clusters, problems)
-        if cluster is not None:
-            clusters[name] = cluster
+    if raw_clusters is not None:
+        for name, entry in raw_clusters.items():
+            cluster = _parse_cluster(f"clusters.{name}", entry, raw_clusters, problems)
+            if cluster is not None:
+                clusters[name] = cluster
 
     for use_case, cluster_name in (routes or {}).items():
         path = f"routes.{use_case}"
@@ -287,7 +287,7 @@ def _parse_config(
 
 
 def _parse_cluster(
-    path: str, raw: object, all_clusters: Mapping[str, Any], problems: list[str]
+    path: str, raw: object, raw_clusters: Mapping[str, Any], problems: list[str]
 ) -> Optional[Union[ClusterConfig, DelegatorConfig]]:
     before = len(problems)
     if not _check_type(path, raw, Mapping, problems):
@@ -319,7 +319,7 @@ def _parse_cluster(
         values["hosts"] = tuple(HostConfig(**host) for host in hosts)
         return RedisClusterConfig(**values)
     if kind == "delegator":
-        return _parse_delegator(path, rest, all_clusters, problems)
+        return _parse_delegator(path, rest, raw_clusters, problems)
     problems.append(f"{path}.kind: unknown kind {kind!r}")
     return None
 
@@ -327,14 +327,16 @@ def _parse_cluster(
 def _parse_delegator(
     path: str,
     raw: Mapping[str, Any],
-    all_clusters: Mapping[str, Any],
+    raw_clusters: Mapping[str, Any],
     problems: list[str],
 ) -> Optional[DelegatorConfig]:
     before = len(problems)
     values = _read_fields(path, raw, _DELEGATOR_FIELDS, problems)
     members: list[DelegatorMember] = []
     for i, entry in enumerate(values.get("clusters", [])):
-        member = _parse_member(f"{path}.clusters[{i}]", entry, all_clusters, problems)
+        member = _parse_delegator_member(
+            f"{path}.clusters[{i}]", entry, raw_clusters, problems
+        )
         if member is not None:
             members.append(member)
     if len(problems) > before:
@@ -352,16 +354,16 @@ def _parse_delegator(
     return DelegatorConfig(clusters=tuple(members))
 
 
-def _parse_member(
-    path: str, raw: object, all_clusters: Mapping[str, Any], problems: list[str]
+def _parse_delegator_member(
+    path: str, raw: object, raw_clusters: Mapping[str, Any], problems: list[str]
 ) -> Optional[DelegatorMember]:
     before = len(problems)
-    values = _read_fields(path, raw, _MEMBER_FIELDS, problems)
+    values = _read_fields(path, raw, _DELEGATOR_MEMBER_FIELDS, problems)
     if len(problems) > before:
         return None
     name, primary, exposure = values["name"], values["primary"], values["exposure"]
 
-    target = all_clusters.get(name)
+    target = raw_clusters.get(name)
     if target is None:
         problems.append(f"{path}.name: missing cluster {name!r}")
     elif isinstance(target, Mapping) and target.get("kind") == "delegator":
@@ -378,7 +380,12 @@ def _parse_member(
         problems.append(f"{path}.exposure: only secondaries have an exposure")
     elif not primary and exposure is None:
         problems.append(f"{path}.exposure: missing on a secondary")
-    elif not primary and not _is_fraction(exposure):
+    # bool is a subclass of int, but `true` is not a valid exposure.
+    elif not primary and (
+        not isinstance(exposure, (int, float))
+        or isinstance(exposure, bool)
+        or not 0.0 <= exposure <= 1.0
+    ):
         problems.append(
             f"{path}.exposure: expected a number from 0.0 to 1.0, got {exposure!r}"
         )
@@ -386,12 +393,3 @@ def _parse_member(
     if len(problems) > before:
         return None
     return DelegatorMember(name, primary, None if primary else float(exposure))
-
-
-def _is_fraction(value: object) -> bool:
-    # bool is a subclass of int, but `true` is not a valid exposure.
-    return (
-        isinstance(value, (int, float))
-        and not isinstance(value, bool)
-        and 0.0 <= value <= 1.0
-    )

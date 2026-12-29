@@ -49,7 +49,7 @@ def _valid_config() -> dict[str, Any]:
     }
 
 
-def _delegator(members: Any) -> dict[str, Any]:
+def _delegator_config(members: Any) -> dict[str, Any]:
     """
     A config with a delegator `d`, listed before the clusters it can use.
     """
@@ -426,7 +426,7 @@ def test_validation_rule(config: Any, expected: str) -> None:
 
 def test_set_config_builds_delegator() -> None:
     set_config(
-        _delegator(
+        _delegator_config(
             [
                 PRIMARY,
                 {"name": "new", "primary": False, "exposure": 0},
@@ -501,7 +501,7 @@ def test_set_config_builds_delegator() -> None:
     ],
 )
 def test_delegator_validation_rule(members: Any, expected: str) -> None:
-    assert _problems(_delegator(members)) == [expected]
+    assert _problems(_delegator_config(members)) == [expected]
 
 
 def test_no_default_cluster_is_valid() -> None:
