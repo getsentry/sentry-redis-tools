@@ -332,61 +332,66 @@ def _parse_delegator(
 ) -> Optional[DelegatorConfig]:
     before = len(problems)
     values = _read_fields(path, raw, _DELEGATOR_FIELDS, problems)
-    members: list[dict[str, Any]] = []
-    seen: set[str] = set()
+    members: list[DelegatorMember] = []
     for i, entry in enumerate(values.get("clusters", [])):
-        member_path = f"{path}.clusters[{i}]"
-        member = _read_fields(member_path, entry, _MEMBER_FIELDS, problems)
-        members.append(member)
-
-        name = member.get("name")
-        if name is not None:
-            target = all_clusters.get(name)
-            if target is None:
-                problems.append(f"{member_path}.name: missing cluster {name!r}")
-            elif isinstance(target, Mapping) and target.get("kind") == "delegator":
-                problems.append(
-                    f"{member_path}.name: {name!r} is a delegator, "
-                    "delegators cannot be nested"
-                )
-            elif isinstance(target, Mapping) and "key_prefix" in target:
-                problems.append(
-                    f"{member_path}.name: {name!r} has a key_prefix, "
-                    "which a delegator member cannot have"
-                )
-            if name in seen:
-                problems.append(f"{member_path}.name: {name!r} is listed twice")
-            seen.add(name)
-
-        primary = member.get("primary")
-        exposure = member.get("exposure")
-        if primary is True and exposure is not None:
-            problems.append(
-                f"{member_path}.exposure: only secondaries have an exposure"
-            )
-        elif primary is False:
-            if exposure is None:
-                problems.append(f"{member_path}.exposure: missing on a secondary")
-            elif (
-                not isinstance(exposure, (int, float))
-                or isinstance(exposure, bool)
-                or not 0.0 <= exposure <= 1.0
-            ):
-                problems.append(
-                    f"{member_path}.exposure: expected a number from 0.0 to 1.0, "
-                    f"got {exposure!r}"
-                )
-            else:
-                member["exposure"] = float(exposure)
-
-    if "clusters" in values and all("primary" in member for member in members):
-        primaries = sum(1 for member in members if member["primary"])
-        if primaries != 1:
-            problems.append(
-                f"{path}.clusters: expected exactly 1 primary, got {primaries}"
-            )
+        member = _parse_member(f"{path}.clusters[{i}]", entry, all_clusters, problems)
+        if member is not None:
+            members.append(member)
     if len(problems) > before:
         return None
-    return DelegatorConfig(
-        clusters=tuple(DelegatorMember(**member) for member in members)
+
+    names = [member.name for member in members]
+    for i, name in enumerate(names):
+        if name in names[:i]:
+            problems.append(f"{path}.clusters[{i}].name: {name!r} is listed twice")
+    primaries = sum(member.primary for member in members)
+    if primaries != 1:
+        problems.append(f"{path}.clusters: expected exactly 1 primary, got {primaries}")
+    if len(problems) > before:
+        return None
+    return DelegatorConfig(clusters=tuple(members))
+
+
+def _parse_member(
+    path: str, raw: object, all_clusters: Mapping[str, Any], problems: list[str]
+) -> Optional[DelegatorMember]:
+    before = len(problems)
+    values = _read_fields(path, raw, _MEMBER_FIELDS, problems)
+    if len(problems) > before:
+        return None
+    name, primary, exposure = values["name"], values["primary"], values["exposure"]
+
+    target = all_clusters.get(name)
+    if target is None:
+        problems.append(f"{path}.name: missing cluster {name!r}")
+    elif isinstance(target, Mapping) and target.get("kind") == "delegator":
+        problems.append(
+            f"{path}.name: {name!r} is a delegator, delegators cannot be nested"
+        )
+    elif isinstance(target, Mapping) and "key_prefix" in target:
+        problems.append(
+            f"{path}.name: {name!r} has a key_prefix, "
+            "which a delegator member cannot have"
+        )
+
+    if primary and exposure is not None:
+        problems.append(f"{path}.exposure: only secondaries have an exposure")
+    elif not primary and exposure is None:
+        problems.append(f"{path}.exposure: missing on a secondary")
+    elif not primary and not _is_fraction(exposure):
+        problems.append(
+            f"{path}.exposure: expected a number from 0.0 to 1.0, got {exposure!r}"
+        )
+
+    if len(problems) > before:
+        return None
+    return DelegatorMember(name, primary, None if primary else float(exposure))
+
+
+def _is_fraction(value: object) -> bool:
+    # bool is a subclass of int, but `true` is not a valid exposure.
+    return (
+        isinstance(value, (int, float))
+        and not isinstance(value, bool)
+        and 0.0 <= value <= 1.0
     )
