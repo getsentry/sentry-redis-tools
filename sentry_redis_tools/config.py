@@ -74,9 +74,29 @@ ClusterConfig = Union[SingleClusterConfig, RedisClusterConfig]
 
 
 @dataclass(frozen=True)
+class DelegatorMember:
+    """
+    One of the clusters of a `delegator`.
+    """
+
+    name: str
+    primary: bool
+    exposure: Optional[float] = None
+
+
+@dataclass(frozen=True)
+class DelegatorConfig:
+    """
+    A cluster of kind `delegator`: commands go to the primary, writes are mirrored to the secondaries.
+    """
+
+    clusters: tuple[DelegatorMember, ...]
+
+
+@dataclass(frozen=True)
 class UseCaseConfig:
     routes: Mapping[str, str]
-    clusters: Mapping[str, ClusterConfig]
+    clusters: Mapping[str, Union[ClusterConfig, DelegatorConfig]]
 
 
 @dataclass(frozen=True)
@@ -185,6 +205,13 @@ _CLUSTER_FIELDS: _Fields = {
     "client_args": (Mapping, {}),
     "key_prefix": (str, None),
 }
+_DELEGATOR_FIELDS: _Fields = {"clusters": (list, _REQUIRED)}
+# `exposure` is checked on its own: an int or a float, from 0.0 to 1.0.
+_DELEGATOR_MEMBER_FIELDS: _Fields = {
+    "name": (str, _REQUIRED),
+    "primary": (bool, _REQUIRED),
+    "exposure": (object, None),
+}
 
 
 def _check_type(path: str, value: object, kind: type, problems: list[str]) -> bool:
@@ -235,11 +262,12 @@ def _parse_config(
     raw_clusters = values.get("clusters")
     routes = values.get("routes")
 
-    clusters: dict[str, ClusterConfig] = {}
-    for name, entry in (raw_clusters or {}).items():
-        cluster = _parse_cluster(f"clusters.{name}", entry, problems)
-        if cluster is not None:
-            clusters[name] = cluster
+    clusters: dict[str, Union[ClusterConfig, DelegatorConfig]] = {}
+    if raw_clusters is not None:
+        for name, entry in raw_clusters.items():
+            cluster = _parse_cluster(f"clusters.{name}", entry, raw_clusters, problems)
+            if cluster is not None:
+                clusters[name] = cluster
 
     for use_case, cluster_name in (routes or {}).items():
         path = f"routes.{use_case}"
@@ -259,8 +287,8 @@ def _parse_config(
 
 
 def _parse_cluster(
-    path: str, raw: object, problems: list[str]
-) -> Optional[ClusterConfig]:
+    path: str, raw: object, raw_clusters: Mapping[str, Any], problems: list[str]
+) -> Optional[Union[ClusterConfig, DelegatorConfig]]:
     before = len(problems)
     if not _check_type(path, raw, Mapping, problems):
         return None
@@ -290,5 +318,78 @@ def _parse_cluster(
             return None
         values["hosts"] = tuple(HostConfig(**host) for host in hosts)
         return RedisClusterConfig(**values)
+    if kind == "delegator":
+        return _parse_delegator(path, rest, raw_clusters, problems)
     problems.append(f"{path}.kind: unknown kind {kind!r}")
     return None
+
+
+def _parse_delegator(
+    path: str,
+    raw: Mapping[str, Any],
+    raw_clusters: Mapping[str, Any],
+    problems: list[str],
+) -> Optional[DelegatorConfig]:
+    before = len(problems)
+    values = _read_fields(path, raw, _DELEGATOR_FIELDS, problems)
+    members: list[DelegatorMember] = []
+    for i, entry in enumerate(values.get("clusters", [])):
+        member = _parse_delegator_member(
+            f"{path}.clusters[{i}]", entry, raw_clusters, problems
+        )
+        if member is not None:
+            members.append(member)
+    if len(problems) > before:
+        return None
+
+    names = [member.name for member in members]
+    for i, name in enumerate(names):
+        if name in names[:i]:
+            problems.append(f"{path}.clusters[{i}].name: {name!r} is listed twice")
+    primaries = sum(member.primary for member in members)
+    if primaries != 1:
+        problems.append(f"{path}.clusters: expected exactly 1 primary, got {primaries}")
+    if len(problems) > before:
+        return None
+    return DelegatorConfig(clusters=tuple(members))
+
+
+def _parse_delegator_member(
+    path: str, raw: object, raw_clusters: Mapping[str, Any], problems: list[str]
+) -> Optional[DelegatorMember]:
+    before = len(problems)
+    values = _read_fields(path, raw, _DELEGATOR_MEMBER_FIELDS, problems)
+    if len(problems) > before:
+        return None
+    name, primary, exposure = values["name"], values["primary"], values["exposure"]
+
+    target = raw_clusters.get(name)
+    if target is None:
+        problems.append(f"{path}.name: missing cluster {name!r}")
+    elif isinstance(target, Mapping) and target.get("kind") == "delegator":
+        problems.append(
+            f"{path}.name: {name!r} is a delegator, delegators cannot be nested"
+        )
+    elif isinstance(target, Mapping) and "key_prefix" in target:
+        problems.append(
+            f"{path}.name: {name!r} has a key_prefix, "
+            "which a delegator member cannot have"
+        )
+
+    if primary and exposure is not None:
+        problems.append(f"{path}.exposure: only secondaries have an exposure")
+    elif not primary and exposure is None:
+        problems.append(f"{path}.exposure: missing on a secondary")
+    # bool is a subclass of int, but `true` is not a valid exposure.
+    elif not primary and (
+        not isinstance(exposure, (int, float))
+        or isinstance(exposure, bool)
+        or not 0.0 <= exposure <= 1.0
+    ):
+        problems.append(
+            f"{path}.exposure: expected a number from 0.0 to 1.0, got {exposure!r}"
+        )
+
+    if len(problems) > before:
+        return None
+    return DelegatorMember(name, primary, None if primary else float(exposure))

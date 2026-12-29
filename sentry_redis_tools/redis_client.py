@@ -55,6 +55,7 @@ from sentry_redis_tools.commands import (
 )
 from sentry_redis_tools.config import (
     ClusterConfig,
+    DelegatorConfig,
     RedisClusterConfig,
     SingleClusterConfig,
     TtlPolicy,
@@ -63,6 +64,7 @@ from sentry_redis_tools.errors import (
     ConfigNotSetError,
     MissingTTLError,
     NoDefaultClusterError,
+    SentryRedisToolsError,
     UnknownUseCaseError,
     UnsupportedCommandError,
 )
@@ -867,6 +869,11 @@ def get_client(use_case: str, *, decode_responses: bool = True) -> RedisClient:
             )
         cluster_name = _DEFAULT_CLUSTER
     cluster = state.config.clusters[cluster_name]
+    if isinstance(cluster, DelegatorConfig):
+        raise SentryRedisToolsError(
+            f"use case {name!r} routes to delegator {cluster_name!r}, "
+            "which has no client yet"
+        )
 
     with _cache_lock:
         if _cache_state is not state:
