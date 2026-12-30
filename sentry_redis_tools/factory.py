@@ -44,12 +44,6 @@ _DEFAULT_CLUSTER = "default"
 _BASE_ARGS: Mapping[str, Any] = {"socket_timeout": 3.0}
 _CLUSTER_BASE_ARGS: Mapping[str, Any] = {**_BASE_ARGS, "max_connections": 16}
 
-# redis-py-cluster 2.x only
-_REDIS_PY_CLUSTER_BASE_ARGS: Mapping[str, Any] = {
-    "max_connections_per_node": True,
-    "skip_full_coverage_check": True,
-}
-
 
 def _build_backing(cluster: ClusterConfig, decode_responses: bool) -> Any:
     """
@@ -73,11 +67,9 @@ def _build_backing(cluster: ClusterConfig, decode_responses: bool) -> Any:
             ],
             read_from_replicas=cluster.read_from_replicas,
             decode_responses=decode_responses,
-            **{
-                **_CLUSTER_BASE_ARGS,
-                **_REDIS_PY_CLUSTER_BASE_ARGS,
-                **cluster.client_args,
-            },
+            max_connections_per_node=True,
+            skip_full_coverage_check=True,
+            **{**_CLUSTER_BASE_ARGS, **cluster.client_args},
         )
 
     from redis.cluster import ClusterNode
