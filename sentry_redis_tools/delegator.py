@@ -11,6 +11,7 @@ from __future__ import annotations
 import atexit
 import binascii
 import contextlib
+import contextvars
 import logging
 import os
 import queue
@@ -195,7 +196,9 @@ class _Worker:
                 thread = threading.Thread(
                     target=self._run, name=f"delegator-{self.name}", daemon=True
                 )
-                thread.start()
+                # In an empty context, so that the Sentry SDK does not record every
+                # mirrored write in the trace of the call that got here first
+                contextvars.Context().run(thread.start)
                 self._thread = thread
                 if not _exit_hook_set:
                     _exit_hook_set = True
