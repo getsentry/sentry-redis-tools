@@ -58,43 +58,35 @@ def _build_backing(cluster: ClusterConfig, decode_responses: bool) -> Any:
     """
     if isinstance(cluster, SingleClusterConfig):
         return FailoverRedis(
-            **{
-                **_BASE_ARGS,
-                **cluster.client_args,
-                "host": cluster.host,
-                "port": cluster.port,
-                "db": cluster.db,
-                "decode_responses": decode_responses,
-            }
+            host=cluster.host,
+            port=cluster.port,
+            db=cluster.db,
+            decode_responses=decode_responses,
+            **{**_BASE_ARGS, **cluster.client_args},
         )
 
     if _REDIS_PY_CLUSTER:
         return RetryingRedisCluster(
+            # A new list each time: redis-py-cluster changes the dicts.
+            startup_nodes=[
+                {"host": host.host, "port": host.port} for host in cluster.hosts
+            ],
+            read_from_replicas=cluster.read_from_replicas,
+            decode_responses=decode_responses,
             **{
                 **_CLUSTER_BASE_ARGS,
                 **_REDIS_PY_CLUSTER_BASE_ARGS,
                 **cluster.client_args,
-                # A new list each time: redis-py-cluster changes the dicts.
-                "startup_nodes": [
-                    {"host": host.host, "port": host.port} for host in cluster.hosts
-                ],
-                "read_from_replicas": cluster.read_from_replicas,
-                "decode_responses": decode_responses,
-            }
+            },
         )
 
     from redis.cluster import ClusterNode
 
     return RetryingRedisCluster(
-        **{
-            **_CLUSTER_BASE_ARGS,
-            **cluster.client_args,
-            "startup_nodes": [
-                ClusterNode(host.host, host.port) for host in cluster.hosts
-            ],
-            "read_from_replicas": cluster.read_from_replicas,
-            "decode_responses": decode_responses,
-        }
+        startup_nodes=[ClusterNode(host.host, host.port) for host in cluster.hosts],
+        read_from_replicas=cluster.read_from_replicas,
+        decode_responses=decode_responses,
+        **{**_CLUSTER_BASE_ARGS, **cluster.client_args},
     )
 
 
