@@ -12,12 +12,12 @@ from __future__ import annotations
 import threading
 from typing import Any, Mapping, Optional
 
-from sentry_redis_tools import config as _config
 from sentry_redis_tools.config import (
     ClusterConfig,
     DelegatorConfig,
     RedisClusterConfig,
     SingleClusterConfig,
+    _get_state,
 )
 from sentry_redis_tools.errors import (
     ConfigNotSetError,
@@ -109,7 +109,7 @@ def get_client(use_case: str, *, decode_responses: bool = True) -> RedisClient:
     """
     global _cache_state
 
-    state = _config._get_state()
+    state = _get_state()
     if state is None:
         raise ConfigNotSetError("call set_config before get_client")
 
