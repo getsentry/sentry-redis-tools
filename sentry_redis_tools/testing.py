@@ -4,7 +4,7 @@ Helpers for tests of code that uses `get_client`
 
 import time
 
-from sentry_redis_tools import redis_client as _redis_client
+from sentry_redis_tools import factory as _factory
 
 __all__ = ["drain_delegators"]
 
@@ -15,7 +15,7 @@ def drain_delegators(timeout: float = 5.0) -> None:
     their secondaries. Raises `TimeoutError` after `timeout` seconds.
     """
     deadline = time.monotonic() + timeout
-    for worker in list(_redis_client._workers.values()):
+    for worker in list(_factory._workers.values()):
         if not worker.drain(deadline - time.monotonic()):
             raise TimeoutError(
                 f"secondary {worker.name!r} still has queued writes after {timeout} s"

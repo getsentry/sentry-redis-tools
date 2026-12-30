@@ -32,6 +32,7 @@ from sentry_redis_tools import (
 )
 from sentry_redis_tools import config as config_module
 from sentry_redis_tools import delegator as delegator_module
+from sentry_redis_tools import factory as factory_module
 from sentry_redis_tools import redis_client as redis_client_module
 from sentry_redis_tools.config import TtlPolicy
 from sentry_redis_tools.prefixed_client import PrefixedRedisClusterClient
@@ -149,7 +150,7 @@ class _BuildCounter:
 @pytest.fixture
 def builds(monkeypatch: pytest.MonkeyPatch) -> _BuildCounter:
     counter = _BuildCounter()
-    monkeypatch.setattr(redis_client_module, "_build_backing", counter)
+    monkeypatch.setattr(factory_module, "_build_backing", counter)
     return counter
 
 
@@ -1946,7 +1947,7 @@ def test_delegator_records_its_config_outside_the_cache_lock() -> None:
 
     class SlowMetrics(RecordingMetrics):
         def gauge(self, *args: Any, **kwargs: Any) -> None:
-            held.append(redis_client_module._cache_lock.locked())
+            held.append(factory_module._cache_lock.locked())
 
     set_config(_delegator(SINGLE, SINGLE_DB1), metrics=SlowMetrics())
     get_client("uc")
