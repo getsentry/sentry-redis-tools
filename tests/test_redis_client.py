@@ -28,6 +28,7 @@ from sentry_redis_tools import (
     set_config,
 )
 from sentry_redis_tools import config as config_module
+from sentry_redis_tools import factory as factory_module
 from sentry_redis_tools import redis_client as redis_client_module
 from sentry_redis_tools.config import TtlPolicy
 from sentry_redis_tools.prefixed_client import PrefixedRedisClusterClient
@@ -99,7 +100,7 @@ class _BuildCounter:
 @pytest.fixture
 def builds(monkeypatch: pytest.MonkeyPatch) -> _BuildCounter:
     counter = _BuildCounter()
-    monkeypatch.setattr(redis_client_module, "_build_backing", counter)
+    monkeypatch.setattr(factory_module, "_build_backing", counter)
     return counter
 
 
