@@ -14,13 +14,13 @@ from sentry_redis_tools.errors import (
     UnsupportedCommandError,
 )
 
+from sentry_redis_tools.factory import get_client
 from sentry_redis_tools.redis_client import (
     RedisClient,
     RedisClientPipeline,
     RedisClientScript,
     RedisClusterClient,
     StrictRedisClient,
-    get_client,
 )
 
 __all__ = [
