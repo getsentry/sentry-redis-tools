@@ -52,12 +52,6 @@ _DEFAULT_CLUSTER = "default"
 _BASE_ARGS: Mapping[str, Any] = {"socket_timeout": 3.0}
 _CLUSTER_BASE_ARGS: Mapping[str, Any] = {**_BASE_ARGS, "max_connections": 16}
 
-# redis-py-cluster 2.x only
-_REDIS_PY_CLUSTER_BASE_ARGS: Mapping[str, Any] = {
-    "max_connections_per_node": True,
-    "skip_full_coverage_check": True,
-}
-
 
 def _build_backing(cluster: ClusterConfig, decode_responses: bool) -> Any:
     """
@@ -66,43 +60,33 @@ def _build_backing(cluster: ClusterConfig, decode_responses: bool) -> Any:
     """
     if isinstance(cluster, SingleClusterConfig):
         return FailoverRedis(
-            **{
-                **_BASE_ARGS,
-                **cluster.client_args,
-                "host": cluster.host,
-                "port": cluster.port,
-                "db": cluster.db,
-                "decode_responses": decode_responses,
-            }
+            host=cluster.host,
+            port=cluster.port,
+            db=cluster.db,
+            decode_responses=decode_responses,
+            **{**_BASE_ARGS, **cluster.client_args},
         )
 
     if _REDIS_PY_CLUSTER:
         return RetryingRedisCluster(
-            **{
-                **_CLUSTER_BASE_ARGS,
-                **_REDIS_PY_CLUSTER_BASE_ARGS,
-                **cluster.client_args,
-                # A new list each time: redis-py-cluster changes the dicts.
-                "startup_nodes": [
-                    {"host": host.host, "port": host.port} for host in cluster.hosts
-                ],
-                "read_from_replicas": cluster.read_from_replicas,
-                "decode_responses": decode_responses,
-            }
+            # A new list each time: redis-py-cluster changes the dicts.
+            startup_nodes=[
+                {"host": host.host, "port": host.port} for host in cluster.hosts
+            ],
+            read_from_replicas=cluster.read_from_replicas,
+            decode_responses=decode_responses,
+            max_connections_per_node=True,
+            skip_full_coverage_check=True,
+            **{**_CLUSTER_BASE_ARGS, **cluster.client_args},
         )
 
     from redis.cluster import ClusterNode
 
     return RetryingRedisCluster(
-        **{
-            **_CLUSTER_BASE_ARGS,
-            **cluster.client_args,
-            "startup_nodes": [
-                ClusterNode(host.host, host.port) for host in cluster.hosts
-            ],
-            "read_from_replicas": cluster.read_from_replicas,
-            "decode_responses": decode_responses,
-        }
+        startup_nodes=[ClusterNode(host.host, host.port) for host in cluster.hosts],
+        read_from_replicas=cluster.read_from_replicas,
+        decode_responses=decode_responses,
+        **{**_CLUSTER_BASE_ARGS, **cluster.client_args},
     )
 
 
