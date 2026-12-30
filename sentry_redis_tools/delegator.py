@@ -240,8 +240,8 @@ class DelegatorClient(RedisClient):
     primary; writes that succeed there are mirrored to each secondary that
     selects them, by a background worker.
 
-    Behaves as the client of the primary's kind, so the concrete classes are
-    `StrictDelegatorClient` and `ClusterDelegatorClient`.
+    Not instantiated directly. Behaves as the client of the primary's kind, so the
+    concrete classes are `StrictDelegatorClient` and `ClusterDelegatorClient`.
     """
 
     _kind = "delegator"
