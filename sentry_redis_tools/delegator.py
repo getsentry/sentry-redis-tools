@@ -60,19 +60,6 @@ _QUEUE_SIZE = 10_000
 _BATCH_SIZE = 100
 
 
-def _unconfirmed(error: object) -> bool:
-    """
-    Whether the primary may or may not have run the command that got `error`. Its
-    writes are counted as dropped, since the secondary may now differ.
-    """
-    # redis-py-cluster gives up on a command that keeps timing out with a plain
-    # ClusterError. Not its subclass ClusterDownError: there the command did not run.
-    return (
-        isinstance(error, (RedisConnectionError, RedisTimeoutError))
-        or type(error) is ClusterError
-    )
-
-
 class _Unit(NamedTuple):
     """
     The mirrored writes of one call, queued and dropped together
@@ -81,36 +68,6 @@ class _Unit(NamedTuple):
     use_case: str
     commands: list[tuple[Any, ...]]
     enqueued_at: float
-
-
-# Encodes keys as redis-py sends them, so that their slot is the one Redis computes.
-# Assumes the default utf-8; a member with another `encoding` in its `client_args`
-# would need its own client's encoder.
-_KEY_ENCODER = Encoder("utf-8", "strict", False)
-
-
-def _key_slot(key: Any) -> int:
-    """
-    The Redis Cluster hash slot of `key`
-    """
-    data = bytes(_KEY_ENCODER.encode(key))
-    start = data.find(b"{")
-    if start != -1:
-        end = data.find(b"}", start + 1)
-        if end > start + 1:
-            data = data[start + 1 : end]
-    return binascii.crc_hqx(data, 0) % 16384
-
-
-def _key_slots(entry: CommandInfo, args: Sequence[Any]) -> list[int]:
-    words = normalize_args(args)
-    return [_key_slot(words[i]) for i in key_positions(entry, args)]
-
-
-def _selected(slot: int, exposure: float) -> bool:
-    # Fibonacci hashing (10127 ≈ 16384/φ, odd) spreads the mirrored slots over every
-    # node of the secondary, so a low exposure does not make one node hot.
-    return (slot * 10127) % 16384 < exposure * 16384
 
 
 class _Worker:
@@ -232,6 +189,49 @@ class _Worker:
 class _Secondary(NamedTuple):
     worker: _Worker
     exposure: float
+
+
+def _unconfirmed(error: object) -> bool:
+    """
+    Whether the primary may or may not have run the command that got `error`. Its
+    writes are counted as dropped, since the secondary may now differ.
+    """
+    # redis-py-cluster gives up on a command that keeps timing out with a plain
+    # ClusterError. Not its subclass ClusterDownError: there the command did not run.
+    return (
+        isinstance(error, (RedisConnectionError, RedisTimeoutError))
+        or type(error) is ClusterError
+    )
+
+
+# Encodes keys as redis-py sends them, so that their slot is the one Redis computes.
+# Assumes the default utf-8; a member with another `encoding` in its `client_args`
+# would need its own client's encoder.
+_KEY_ENCODER = Encoder("utf-8", "strict", False)
+
+
+def _key_slot(key: Any) -> int:
+    """
+    The Redis Cluster hash slot of `key`
+    """
+    data = bytes(_KEY_ENCODER.encode(key))
+    start = data.find(b"{")
+    if start != -1:
+        end = data.find(b"}", start + 1)
+        if end > start + 1:
+            data = data[start + 1 : end]
+    return binascii.crc_hqx(data, 0) % 16384
+
+
+def _key_slots(entry: CommandInfo, args: Sequence[Any]) -> list[int]:
+    words = normalize_args(args)
+    return [_key_slot(words[i]) for i in key_positions(entry, args)]
+
+
+def _selected(slot: int, exposure: float) -> bool:
+    # Fibonacci hashing (10127 ≈ 16384/φ, odd) spreads the mirrored slots over every
+    # node of the secondary, so a low exposure does not make one node hot.
+    return (slot * 10127) % 16384 < exposure * 16384
 
 
 class DelegatorClient(RedisClient):
