@@ -1,3 +1,4 @@
+import contextvars
 import enum
 import gc
 import logging
@@ -1957,6 +1958,30 @@ def test_delegator_records_its_config_outside_the_cache_lock() -> None:
     get_client("uc")
     # Once, for the call that built the client
     assert held == [False]
+
+
+def test_delegator_worker_does_not_start_in_the_callers_context(
+    metrics: RecordingMetrics, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The Sentry SDK patches `Thread.start` to copy the trace it finds in the context
+    trace: contextvars.ContextVar[str] = contextvars.ContextVar("trace")
+    seen: list[Optional[str]] = []
+    start = threading.Thread.start
+
+    def recording_start(self: threading.Thread) -> None:
+        seen.append(trace.get(None))
+        start(self)
+
+    monkeypatch.setattr(threading.Thread, "start", recording_start)
+    client = _delegator_metrics(metrics)
+    token = trace.set("caller")
+    try:
+        client.incr("n")
+    finally:
+        trace.reset(token)
+    _drain()
+    assert seen == [None]
+    assert _plain_db1().get("n") == b"1"
 
 
 def test_delegator_clients_share_one_worker_per_secondary() -> None:
