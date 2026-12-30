@@ -25,7 +25,6 @@ from redis.connection import Encoder
 from redis.exceptions import ConnectionError as RedisConnectionError
 from redis.exceptions import TimeoutError as RedisTimeoutError
 
-from sentry_redis_tools import redis_client as _redis_client
 from sentry_redis_tools.commands import (
     CommandInfo,
     key_positions,
@@ -346,8 +345,6 @@ def _close_workers() -> None:
 def _reset_after_fork() -> None:
     global _exit_hook_set
     _exit_hook_set = False
-    # Another thread of the parent may have held it
-    _redis_client._cache_lock = threading.Lock()
     for worker in list(_all_workers):
         worker.reset_after_fork()
 
