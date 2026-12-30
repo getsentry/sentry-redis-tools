@@ -14,12 +14,13 @@ import os
 import threading
 from typing import Any, Mapping, Optional
 
-from sentry_redis_tools import config as _config
 from sentry_redis_tools.config import (
     ClusterConfig,
     DelegatorConfig,
     RedisClusterConfig,
     SingleClusterConfig,
+    _get_state,
+    _State,
 )
 from sentry_redis_tools.delegator import (
     ClusterDelegatorClient,
@@ -128,7 +129,7 @@ def get_client(use_case: str, *, decode_responses: bool = True) -> RedisClient:
     """
     global _cache_state
 
-    state = _config._get_state()
+    state = _get_state()
     if state is None:
         raise ConfigNotSetError("call set_config before get_client")
 
@@ -167,7 +168,7 @@ def get_client(use_case: str, *, decode_responses: bool = True) -> RedisClient:
 
 
 def _build_client(
-    state: _config._State, use_case: str, cluster_name: str, decode_responses: bool
+    state: _State, use_case: str, cluster_name: str, decode_responses: bool
 ) -> RedisClient:
     """
     Build the client of a use case. Call with `_cache_lock` held.
@@ -208,16 +209,14 @@ def _build_client(
     return StrictRedisClient(*args, **options)
 
 
-def _member(state: _config._State, name: str) -> ClusterConfig:
+def _member(state: _State, name: str) -> ClusterConfig:
     cluster = state.config.clusters[name]
     # `set_config` refuses a delegator as a member of another
     assert not isinstance(cluster, DelegatorConfig)
     return cluster
 
 
-def _build_secondaries(
-    state: _config._State, delegator: DelegatorConfig
-) -> list[_Secondary]:
+def _build_secondaries(state: _State, delegator: DelegatorConfig) -> list[_Secondary]:
     """
     Build the secondaries of a delegator. Call with `_cache_lock` held.
     """
