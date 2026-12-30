@@ -9,6 +9,7 @@ secondary.
 from __future__ import annotations
 
 import binascii
+import contextvars
 import logging
 import queue
 import threading
@@ -171,7 +172,9 @@ class _Worker:
                     self._thread = threading.Thread(
                         target=self._run, name=f"delegator-{self.name}", daemon=True
                     )
-                    self._thread.start()
+                    # In an empty context, so that the Sentry SDK does not record
+                    # every mirrored write in the trace of the call that got here first
+                    contextvars.Context().run(self._thread.start)
         try:
             self.queue.put_nowait(unit)
         except queue.Full:
