@@ -582,6 +582,22 @@ class RedisClusterClientPipeline(RedisClientPipeline, ClusterPipeline):  # type:
         raise UnsupportedCommandError("scan_iter is not supported in a pipeline")
 
 
+# Maps each script's sha to its body. A delegator needs the body to send `EVAL` to a
+# secondary that doesn't have the script. This is never cleared, because lock scripts
+# are only registered once per process.
+_script_bodies: dict[str, bytes] = {}
+
+
+def _remember_script(script: Union[str, bytes]) -> str:
+    """
+    Save the body of a script and return its sha
+    """
+    body = script.encode("utf-8") if isinstance(script, str) else script
+    sha = hashlib.sha1(body).hexdigest()
+    _script_bodies.setdefault(sha, body)
+    return sha
+
+
 class RedisClientScript:
     """
     A Lua script that runs through a `RedisClient`
@@ -590,8 +606,7 @@ class RedisClientScript:
     def __init__(self, registered_client: RedisClient, script: Union[str, bytes]):
         self.registered_client = registered_client
         self.script = script
-        body = script.encode("utf-8") if isinstance(script, str) else script
-        self.sha = hashlib.sha1(body).hexdigest()
+        self.sha = _remember_script(script)
 
     def __repr__(self) -> str:
         return f"<{type(self).__name__} sha={self.sha!r}>"
