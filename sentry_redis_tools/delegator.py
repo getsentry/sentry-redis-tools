@@ -2,8 +2,8 @@
 The client for a cluster of kind `delegator`.
 
 Every command goes to the primary. The writes that succeed there are mirrored to
-each secondary whose exposure selects them, by one background worker for each
-secondary.
+each secondary whose exposure selects them, by one background worker for each use
+case and secondary.
 """
 
 from __future__ import annotations
@@ -15,7 +15,6 @@ import queue
 import threading
 import time
 from collections import Counter
-from itertools import islice
 from typing import Any, Callable, Mapping, NamedTuple, Optional, Sequence
 
 from redis.connection import Encoder
@@ -54,7 +53,7 @@ __all__ = [
 logger = logging.getLogger(__name__)
 
 _MIRRORED_SCRIPTS = frozenset(["EVAL", "EVALSHA"])
-# Units each secondary's queue holds
+# Units each worker's queue holds
 _QUEUE_SIZE = 10_000
 # Commands the worker sends in one pipeline, unless one unit is larger
 _BATCH_SIZE = 100
@@ -65,19 +64,24 @@ class _Unit(NamedTuple):
     The mirrored writes of one call, queued and dropped together
     """
 
-    use_case: str
     commands: list[tuple[Any, ...]]
     enqueued_at: float
 
 
 class _Worker:
     """
-    Sends the units queued for one secondary, in queue order
+    Sends the units that one use case queued for one secondary, in queue order
     """
 
     def __init__(
-        self, name: str, backing: _Backing, is_cluster: bool, metrics: Optional[Metrics]
+        self,
+        use_case: str,
+        name: str,
+        backing: _Backing,
+        is_cluster: bool,
+        metrics: Optional[Metrics],
     ) -> None:
+        self.use_case = use_case
         self.name = name
         self.is_cluster = is_cluster
         self.queue: queue.Queue[_Unit] = queue.Queue(_QUEUE_SIZE)
@@ -94,7 +98,9 @@ class _Worker:
             with self._lock:
                 if self._thread is None:
                     self._thread = threading.Thread(
-                        target=self._run, name=f"delegator-{self.name}", daemon=True
+                        target=self._run,
+                        name=f"delegator-{self.use_case}-{self.name}",
+                        daemon=True,
                     )
                     # In an empty context, so that the Sentry SDK does not record
                     # every mirrored write in the trace of the call that got here first
@@ -119,55 +125,47 @@ class _Worker:
             try:
                 self._send(units)
             except Exception:
-                logger.exception("redis delegator: secondary %r", self.name)
+                logger.exception(
+                    "redis delegator: secondary %r of %r", self.name, self.use_case
+                )
             finally:
                 for _ in units:
                     self.queue.task_done()
 
     def _send(self, units: list[_Unit]) -> None:
+        commands = [args for unit in units for args in unit.commands]
         try:
             pipe = self._backing.get().pipeline(transaction=False)
-            for unit in units:
-                for args in unit.commands:
-                    pipe.execute_command(*args)
-            replies = iter(pipe.execute(raise_on_error=False))
+            for args in commands:
+                pipe.execute_command(*args)
+            replies = pipe.execute(raise_on_error=False)
         except Exception as e:
-            for unit in units:
-                self.count(
-                    unit.use_case,
-                    "dropped",
-                    len(unit.commands),
-                    "error",
-                    type(e).__name__,
-                )
+            self.count("dropped", len(commands), "error", type(e).__name__)
         else:
-            for unit in units:
-                errors = Counter(
-                    type(reply).__name__
-                    for reply in islice(replies, len(unit.commands))
-                    if isinstance(reply, Exception)
-                )
-                failed = sum(errors.values())
-                self.count(unit.use_case, "written", len(unit.commands) - failed)
-                for error, number in errors.items():
-                    self.count(unit.use_case, "dropped", number, "error", error)
+            errors = Counter(
+                type(reply).__name__
+                for reply in replies
+                if isinstance(reply, Exception)
+            )
+            self.count("written", len(commands) - sum(errors.values()))
+            for error, number in errors.items():
+                self.count("dropped", number, "error", error)
             if self._metrics is not None:
                 self._metrics.timing(
                     "redis.delegator.secondary.lag",
                     time.monotonic() - units[0].enqueued_at,
-                    tags={"secondary": self.name},
+                    tags={"use_case": self.use_case, "secondary": self.name},
                 )
         # Also when the batch failed: a slow secondary is when the queue grows
         if self._metrics is not None:
             self._metrics.gauge(
                 "redis.delegator.secondary.queue_depth",
                 self.queue.qsize(),
-                tags={"secondary": self.name},
+                tags={"use_case": self.use_case, "secondary": self.name},
             )
 
     def count(
         self,
-        use_case: str,
         name: str,
         value: int,
         reason: Optional[str] = None,
@@ -178,7 +176,7 @@ class _Worker:
         """
         if not value or self._metrics is None:
             return
-        tags = {"use_case": use_case, "secondary": self.name}
+        tags = {"use_case": self.use_case, "secondary": self.name}
         if reason is not None:
             tags["reason"] = reason
         if error is not None:
@@ -330,7 +328,7 @@ class DelegatorClient(RedisClient):
                     for args, slots in writes
                     if _selected(slots[0] if slots else 0, exposure)
                 ]
-                worker.count(self.use_case, "skipped", len(writes) - len(selected))
+                worker.count("skipped", len(writes) - len(selected))
                 if not selected:
                     continue
                 if worker.is_cluster and any(
@@ -338,18 +336,16 @@ class DelegatorClient(RedisClient):
                 ):
                     # A cluster rejects these, and on some redis-py versions fails
                     # the whole batch.
-                    worker.count(self.use_case, "dropped", len(selected), "crossslot")
+                    worker.count("dropped", len(selected), "crossslot")
                     continue
                 if dropped is not None:
-                    worker.count(self.use_case, "dropped", len(selected), dropped)
+                    worker.count("dropped", len(selected), dropped)
                     continue
-                unit = _Unit(
-                    self.use_case, [args for args, _ in selected], time.monotonic()
-                )
+                unit = _Unit([args for args, _ in selected], time.monotonic())
                 if worker.put(unit):
-                    worker.count(self.use_case, "enqueued", len(selected))
+                    worker.count("enqueued", len(selected))
                 else:
-                    worker.count(self.use_case, "dropped", len(selected), "queue_full")
+                    worker.count("dropped", len(selected), "queue_full")
         except Exception:
             logger.exception("redis delegator: mirroring for %r", self.use_case)
 
