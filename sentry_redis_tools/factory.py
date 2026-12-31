@@ -10,6 +10,7 @@ Builds the clients.
 
 from __future__ import annotations
 
+import os
 import threading
 from typing import Any, Mapping, Optional
 
@@ -98,6 +99,15 @@ _clients: dict[tuple[str, bool], RedisClient] = {}
 _backings: dict[tuple[str, bool], _Backing] = {}
 # Keyed by use case and secondary
 _workers: dict[tuple[str, str], _Worker] = {}
+
+
+def _reset_after_fork() -> None:
+    global _cache_lock
+    # Another thread of the parent may have held it
+    _cache_lock = threading.Lock()
+
+
+os.register_at_fork(after_in_child=_reset_after_fork)
 
 
 def _get_backing(
