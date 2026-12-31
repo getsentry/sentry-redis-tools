@@ -103,7 +103,7 @@ class _Backing:
 # Attributes that `RedisClient.__init__` sets. `__getattr__` never forwards
 # them, so a client that was not initialized does not build a backing client.
 _OWN_ATTRIBUTES: frozenset[str] = frozenset(
-    ["use_case", "cluster_name", "_backing", "_metrics", "_ttl_policy"]
+    ["use_case", "cluster_name", "_backing", "_metrics", "_ttl_policy", "_secondaries"]
 )
 
 # Tag for metrics associated with a pipeline
