@@ -1829,7 +1829,7 @@ def test_delegator_mirroring_failure_does_not_fail_the_command(
     with caplog.at_level(logging.ERROR, logger="sentry_redis_tools"):
         assert client.set("k", "v") is True
     assert client.get("k") == "v"
-    assert "redis delegator: mirroring for 'uc'" in caplog.text
+    assert "redis delegator: mirroring failed for use case 'uc'" in caplog.text
 
 
 def test_delegator_does_not_mirror_reads(metrics: RecordingMetrics) -> None:

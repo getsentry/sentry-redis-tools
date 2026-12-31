@@ -18,5 +18,6 @@ def drain_delegators(timeout: float = 5.0) -> None:
     for worker in list(_delegator._all_workers):
         if not worker.drain(deadline - time.monotonic()):
             raise TimeoutError(
-                f"secondary {worker.name!r} still has queued writes after {timeout} s"
+                f"use case {worker.use_case!r} still has writes queued for "
+                f"secondary {worker.secondary!r} after {timeout} s"
             )

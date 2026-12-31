@@ -90,13 +90,13 @@ class _Worker:
     def __init__(
         self,
         use_case: str,
-        name: str,
+        secondary: str,
         backing: _Backing,
         is_cluster: bool,
         metrics: Optional[Metrics],
     ) -> None:
         self.use_case = use_case
-        self.name = name
+        self.secondary = secondary
         self.is_cluster = is_cluster
         self._backing = backing
         self._metrics = metrics
@@ -127,7 +127,7 @@ class _Worker:
             if self._thread is None:
                 thread = threading.Thread(
                     target=self._run,
-                    name=f"delegator-{self.use_case}-{self.name}",
+                    name=f"delegator-{self.use_case}-{self.secondary}",
                     daemon=True,
                 )
                 # In an empty context, so that the Sentry SDK does not record every
@@ -197,7 +197,9 @@ class _Worker:
                 self._send(units)
             except Exception:
                 logger.exception(
-                    "redis delegator: secondary %r of %r", self.name, self.use_case
+                    "redis delegator: worker failed for use case %r, secondary %r",
+                    self.use_case,
+                    self.secondary,
                 )
             finally:
                 self._sending = []
@@ -226,14 +228,14 @@ class _Worker:
                 self._metrics.timing(
                     "redis.delegator.secondary.lag",
                     time.monotonic() - units[0].enqueued_at,
-                    tags={"use_case": self.use_case, "secondary": self.name},
+                    tags={"use_case": self.use_case, "secondary": self.secondary},
                 )
         # Also when the batch failed: a slow secondary is when the queue grows
         if self._metrics is not None:
             self._metrics.gauge(
                 "redis.delegator.secondary.queue_depth",
                 self.queue.qsize(),
-                tags={"use_case": self.use_case, "secondary": self.name},
+                tags={"use_case": self.use_case, "secondary": self.secondary},
             )
 
     def count(
@@ -248,7 +250,7 @@ class _Worker:
         """
         if not value or self._metrics is None:
             return
-        tags = {"use_case": self.use_case, "secondary": self.name}
+        tags = {"use_case": self.use_case, "secondary": self.secondary}
         if reason is not None:
             tags["reason"] = reason
         if error is not None:
@@ -268,7 +270,9 @@ def _close_workers() -> None:
             worker.close(deadline - time.monotonic())
         except Exception:
             logger.exception(
-                "redis delegator: closing %r of %r", worker.name, worker.use_case
+                "redis delegator: closing failed for use case %r, secondary %r",
+                worker.use_case,
+                worker.secondary,
             )
 
 
@@ -484,7 +488,9 @@ class DelegatorClient(RedisClient):
                 else:
                     worker.count("dropped", len(known), reason)
         except Exception:
-            logger.exception("redis delegator: mirroring for %r", self.use_case)
+            logger.exception(
+                "redis delegator: mirroring failed for use case %r", self.use_case
+            )
 
 
 class DelegatorClientPipeline(RedisClientPipeline):
