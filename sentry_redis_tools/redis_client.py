@@ -20,8 +20,10 @@ from __future__ import annotations
 import functools
 import hashlib
 import logging
+import os
 import threading
 import time
+import weakref
 from collections import Counter
 from typing import (
     TYPE_CHECKING,
@@ -91,6 +93,7 @@ class _Backing:
     def __init__(self, factory: Callable[[], Any]) -> None:
         self._factory = factory
         self.reset()
+        _all_backings.add(self)
 
     def reset(self) -> None:
         self._lock = threading.Lock()
@@ -101,6 +104,19 @@ class _Backing:
             if self.client is None:
                 self.client = self._factory()
             return self.client
+
+
+# Every backing in the process, also those that a config change replaced
+_all_backings: weakref.WeakSet[_Backing] = weakref.WeakSet()
+
+
+def _reset_after_fork() -> None:
+    # Another thread of the parent may have been using or building the client
+    for backing in list(_all_backings):
+        backing.reset()
+
+
+os.register_at_fork(after_in_child=_reset_after_fork)
 
 
 # Attributes that `RedisClient.__init__` sets. `__getattr__` never forwards

@@ -65,8 +65,8 @@ _SCRIPT_BODY_INDEX = {"EVAL": 1, "SCRIPT LOAD": 2}
 _QUEUE_SIZE = 10_000
 # Commands the worker sends in one pipeline, unless one unit is larger
 _BATCH_SIZE = 100
-# A worker's thread stops after this long with nothing to send. This also ends the
-# threads of workers that a config change replaced.
+# Idle time before a worker's thread stops, so that workers replaced by a config
+# change do not keep theirs
 _IDLE_SECONDS = 5.0
 # How long the process waits at exit for all workers together
 _EXIT_SECONDS = 2.0
@@ -83,8 +83,7 @@ class _Unit(NamedTuple):
 
 class _Worker:
     """
-    Sends the units that one use case queued for one secondary, in queue order. The
-    thread starts when a unit is queued and stops after `_IDLE_SECONDS` without one.
+    Sends the units that one use case queued for one secondary, in queue order
     """
 
     def __init__(
@@ -136,9 +135,8 @@ class _Worker:
                 self._thread = thread
                 if not _exit_hook_set:
                     _exit_hook_set = True
-                    # Not at import: a multiprocessing child clears the hooks it
-                    # inherits. A plain os.fork child keeps them, so remove the
-                    # inherited one first.
+                    # Not at import: a multiprocessing child clears inherited hooks. A
+                    # plain os.fork child keeps them, so unregister first.
                     atexit.unregister(_close_workers)
                     atexit.register(_close_workers)
         return None
@@ -171,8 +169,6 @@ class _Worker:
         Start again in a forked child. The parent still sends what it has queued.
         """
         self._reset()
-        # The parent's thread may have been using or building the client
-        self._backing.reset()
 
     def _run(self) -> None:
         while True:

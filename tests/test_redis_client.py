@@ -2294,6 +2294,7 @@ def test_delegator_in_a_forked_child(
     # As if other threads held them at the time of the fork
     locks = [
         factory_module._cache_lock,
+        client._backing._lock,
         secondary.worker._lock,
         secondary.worker._backing._lock,
     ]
