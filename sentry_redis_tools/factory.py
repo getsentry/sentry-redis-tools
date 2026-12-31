@@ -97,7 +97,8 @@ _cache_lock = threading.Lock()
 _cache_state: Optional[object] = None
 _clients: dict[tuple[str, bool], RedisClient] = {}
 _backings: dict[tuple[str, bool], _Backing] = {}
-_workers: dict[str, _Worker] = {}
+# Keyed by use case and secondary
+_workers: dict[tuple[str, str], _Worker] = {}
 
 
 def _reset_after_fork() -> None:
@@ -190,7 +191,7 @@ def _build_client(
             use_case,
             cluster_name,
             _get_backing(primary.name, primary_config, decode_responses),
-            secondaries=_build_secondaries(state, cluster),
+            secondaries=_build_secondaries(state, use_case, cluster),
             **options,
         )
 
@@ -216,7 +217,9 @@ def _member(state: _State, name: str) -> ClusterConfig:
     return cluster
 
 
-def _build_secondaries(state: _State, delegator: DelegatorConfig) -> list[_Secondary]:
+def _build_secondaries(
+    state: _State, use_case: str, delegator: DelegatorConfig
+) -> list[_Secondary]:
     """
     Build the secondaries of a delegator. Call with `_cache_lock` held.
     """
@@ -226,17 +229,19 @@ def _build_secondaries(state: _State, delegator: DelegatorConfig) -> list[_Secon
             continue
         # `set_config` requires an exposure on each secondary
         assert member.exposure is not None
-        worker = _workers.get(member.name)
+        key = (use_case, member.name)
+        worker = _workers.get(key)
         if worker is None:
             config = _member(state, member.name)
             worker = _Worker(
+                use_case,
                 member.name,
                 # Replies are only counted, so bytes save the decoding
                 _get_backing(member.name, config, False),
                 isinstance(config, RedisClusterConfig),
                 state.metrics,
             )
-            _workers[member.name] = worker
+            _workers[key] = worker
         secondaries.append(_Secondary(worker, member.exposure))
     return secondaries
 

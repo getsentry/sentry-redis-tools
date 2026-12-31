@@ -1903,8 +1903,8 @@ def test_delegator_reports_the_queue_depth_after_each_batch(
     held_workers.set()
     drain_delegators()
     assert _delegator_calls(metrics, "queue_depth") == [
-        (1, {"secondary": "secondary"}),
-        (0, {"secondary": "secondary"}),
+        (1, {"use_case": "uc", "secondary": "secondary"}),
+        (0, {"use_case": "uc", "secondary": "secondary"}),
     ]
 
 
@@ -1927,7 +1927,9 @@ def test_delegator_drops_a_batch_when_the_secondary_fails(
             },
         )
     ]
-    assert _delegator_calls(metrics, "queue_depth") == [(0, {"secondary": "secondary"})]
+    assert _delegator_calls(metrics, "queue_depth") == [
+        (0, {"use_case": "uc", "secondary": "secondary"})
+    ]
     assert _delegator_calls(metrics, "lag") == []
 
 
@@ -1985,11 +1987,13 @@ def test_delegator_worker_does_not_start_in_the_callers_context(
     assert _plain_db1().get("n") == b"1"
 
 
-def test_delegator_clients_share_one_worker_per_secondary() -> None:
+def test_delegator_has_one_worker_per_use_case_and_secondary() -> None:
     with override_config(_delegator(SINGLE, SINGLE_DB1)):
         a = get_client("a")
-        b = get_client("b", decode_responses=False)
-    assert a._secondaries[0].worker is b._secondaries[0].worker
+        a_bytes = get_client("a", decode_responses=False)
+        b = get_client("b")
+    assert a._secondaries[0].worker is a_bytes._secondaries[0].worker
+    assert a._secondaries[0].worker is not b._secondaries[0].worker
 
 
 @pytest.mark.parametrize(
@@ -2549,8 +2553,7 @@ def test_delegator_metrics(
     # So that the worker's metrics come after the client's
     held_workers.set()
     drain_delegators()
-    use_case = {"use_case": "uc", "secondary": "secondary"}
-    secondary = {"secondary": "secondary"}
+    tags = {"use_case": "uc", "secondary": "secondary"}
     assert [
         (call.type, call.name, call.value, call.tags)
         for call in metrics.calls
@@ -2574,11 +2577,11 @@ def test_delegator_metrics(
                 "pipeline": "false",
             },
         ),
-        ("increment", "redis.delegator.secondary.enqueued", 1, use_case),
-        ("increment", "redis.delegator.secondary.written", 1, use_case),
-        ("gauge", "redis.delegator.secondary.queue_depth", 0, secondary),
+        ("increment", "redis.delegator.secondary.enqueued", 1, tags),
+        ("increment", "redis.delegator.secondary.written", 1, tags),
+        ("gauge", "redis.delegator.secondary.queue_depth", 0, tags),
     ]
     [lag] = [call for call in metrics.calls if call.name.endswith(".lag")]
     assert lag.type == "timing"
-    assert lag.tags == secondary
+    assert lag.tags == tags
     assert lag.value >= 0
